@@ -17,17 +17,17 @@ const config: ForgeConfig = {
         return false;
       }
 
-      // Vite bundles JavaScript dependencies; better-sqlite3 must stay loadable.
+      // Vite bundles JavaScript dependencies; the native SQLite addon must stay loadable.
       return !(
         file.startsWith('/.vite') ||
         file === '/node_modules' ||
-        file === '/node_modules/better-sqlite3' ||
-        file.startsWith('/node_modules/better-sqlite3/')
+        file === '/node_modules/better-sqlite3-multiple-ciphers' ||
+        file.startsWith('/node_modules/better-sqlite3-multiple-ciphers/')
       );
     },
   },
   rebuildConfig: {
-    ignoreModules: ['better-sqlite3'],
+    ignoreModules: ['better-sqlite3-multiple-ciphers'],
   },
   makers: [
     new MakerSquirrel({}),

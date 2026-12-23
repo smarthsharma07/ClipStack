@@ -3,9 +3,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
 import { AppSettings } from '../src/main/app-settings';
-import { PersistentClipboardStore } from '../src/main/clipboard/persistent-clipboard-store';
+import {
+  createTestStore,
+  openTestEncryptedDatabase,
+} from './test-store-helpers';
 import {
   DEFAULT_NORMAL_QUOTA_BYTES,
   DEFAULT_RECOVERY_THRESHOLD_BYTES,
@@ -39,6 +41,7 @@ test('missing settings default to Manual', async (t) => {
       startupMode: 'manual',
       normalQuotaBytes: DEFAULT_NORMAL_QUOTA_BYTES,
       recoveryThresholdBytes: DEFAULT_RECOVERY_THRESHOLD_BYTES,
+      legacyPlaintextDisposition: 'pending',
     },
   );
 });
@@ -110,8 +113,8 @@ test('missing settings migrate the existing SQLite preference', async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'clipstack-settings-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
 
-  const store = await PersistentClipboardStore.create(directory);
-  const database = new Database(store.databasePath);
+  const store = await createTestStore(directory);
+  const database = openTestEncryptedDatabase(store.databasePath);
   database
     .prepare(
       `UPDATE app_preferences SET value = 'semi-auto'

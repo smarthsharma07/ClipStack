@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import Database from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { hashClipboardContent } from '../src/main/clipboard/content-processor';
 import { ImageFileStore } from '../src/main/clipboard/image-file-store';
-import { PersistentClipboardStore } from '../src/main/clipboard/persistent-clipboard-store';
 import type { NewClipboardItem } from '../src/main/clipboard/clipboard-types';
+import {
+  createTestStore,
+  openTestEncryptedDatabase,
+} from './test-store-helpers';
 
 const textItem = (content: string, lastCopiedAt: string): NewClipboardItem => {
   const clipboardContent = { type: 'text' as const, content };
@@ -32,7 +34,7 @@ const imageItem = (
 
 test('storage accounting includes SQLite files and identifiable images only', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-storage-'));
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });
@@ -44,7 +46,7 @@ test('storage accounting includes SQLite files and identifiable images only', as
   );
   await store.insert(item);
   const [referencedImage] = await readdir(store.imageDirectory);
-  const orphanImage = `${'a'.repeat(64)}.123e4567-e89b-12d3-a456-426614174000.png`;
+  const orphanImage = 'image-123e4567-e89b-12d3-a456-426614174000.csi';
   await writeFile(
     path.join(store.imageDirectory, orphanImage),
     Buffer.alloc(19),
@@ -55,6 +57,7 @@ test('storage accounting includes SQLite files and identifiable images only', as
   );
   await writeFile(path.join(userDataPath, 'application.log'), Buffer.alloc(43));
 
+  store.close();
   const sidecars = [
     `${store.databasePath}-wal`,
     `${store.databasePath}-shm`,
@@ -79,7 +82,7 @@ test('storage accounting includes SQLite files and identifiable images only', as
 
 test('cleanup preview excludes pins and selected cleanup deletes oldest first transactionally', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-storage-'));
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });
@@ -95,7 +98,7 @@ test('cleanup preview excludes pins and selected cleanup deletes oldest first tr
   await store.insert(newest);
   await store.setPinned(pinned.hash, true);
 
-  const database = new Database(store.databasePath);
+  const database = openTestEncryptedDatabase(store.databasePath);
   database.exec(`
     CREATE TABLE cleanup_order (sequence INTEGER PRIMARY KEY, hash TEXT);
     CREATE TRIGGER record_clipboard_cleanup
@@ -124,7 +127,9 @@ test('cleanup preview excludes pins and selected cleanup deletes oldest first tr
     await store.deleteTemporaryEntries([newest.hash, middle.hash, oldest.hash]),
     3,
   );
-  const resultDatabase = new Database(store.databasePath, { readonly: true });
+  const resultDatabase = openTestEncryptedDatabase(store.databasePath, {
+    readonly: true,
+  });
   const deletionOrder = resultDatabase
     .prepare<[], { hash: string }>(
       'SELECT hash FROM cleanup_order ORDER BY sequence',
@@ -142,7 +147,7 @@ test('cleanup preview excludes pins and selected cleanup deletes oldest first tr
 test('failed image cleanup is diagnosed while cleanup deletion succeeds', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-storage-'));
   const diagnostics: Error[] = [];
-  const store = await PersistentClipboardStore.create(userDataPath, {
+  const store = await createTestStore(userDataPath, {
     onCleanupError: (error) => diagnostics.push(error),
   });
   const originalRemove = ImageFileStore.prototype.remove;

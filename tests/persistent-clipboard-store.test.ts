@@ -1,13 +1,25 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { test } from 'node:test';
-import Database from 'better-sqlite3';
+import { randomUUID } from 'node:crypto';
+import Database from 'better-sqlite3-multiple-ciphers';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { hashClipboardContent } from '../src/main/clipboard/content-processor';
 import { ImageFileStore } from '../src/main/clipboard/image-file-store';
 import { PersistentClipboardStore } from '../src/main/clipboard/persistent-clipboard-store';
 import type { NewClipboardItem } from '../src/main/clipboard/clipboard-types';
+import {
+  createTestStore,
+  openTestEncryptedDatabase,
+} from './test-store-helpers';
 
 const createTextItem = (
   content: string,
@@ -56,7 +68,7 @@ const failRemovalOf = (filename: string): (() => void) => {
 test('reopens the database and recovers persisted text and image content', async (t) => {
   const tempRoot = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
   const userDataPath = path.join(tempRoot, 'nested', 'user-data');
-  let store = await PersistentClipboardStore.create(userDataPath);
+  let store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(tempRoot, { recursive: true, force: true });
@@ -74,7 +86,7 @@ test('reopens the database and recovers persisted text and image content', async
   await store.insert(imageItem);
   store.close();
 
-  store = await PersistentClipboardStore.create(userDataPath);
+  store = await createTestStore(userDataPath);
 
   const storedText = await store.findByHash(textItem.hash);
   assert.ok(storedText && storedText.type === 'text');
@@ -86,7 +98,9 @@ test('reopens the database and recovers persisted text and image content', async
   assert.deepEqual(new Uint8Array(storedImage.content), imageBytes);
   assert.equal(storedImage.lastCopiedAt, imageItem.lastCopiedAt);
 
-  const schema = new Database(store.databasePath, { readonly: true });
+  const schema = openTestEncryptedDatabase(store.databasePath, {
+    readonly: true,
+  });
   assert.equal(schema.pragma('user_version', { simple: true }), 3);
   assert.deepEqual(
     schema
@@ -97,6 +111,25 @@ test('reopens the database and recovers persisted text and image content', async
     [{ version: 1 }, { version: 2 }, { version: 3 }],
   );
   schema.close();
+});
+
+test('rejects an incorrect encryption key for an existing database', async (t) => {
+  const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
+  let store = await createTestStore(userDataPath);
+  t.after(async () => {
+    store.close();
+    await rm(userDataPath, { recursive: true, force: true });
+  });
+
+  const item = createTextItem('encrypted history', '2026-12-23T10:00:00.000Z');
+  await store.insert(item);
+  store.close();
+
+  await assert.rejects(
+    PersistentClipboardStore.create(userDataPath, {
+      encryptionKey: Buffer.alloc(32, 0x92),
+    }),
+  );
 });
 
 test('migrates existing temporary entries to the 24-hour expiry policy', async (t) => {
@@ -130,7 +163,7 @@ test('migrates existing temporary entries to the 24-hour expiry policy', async (
     .run(item.hash, item.content, item.lastCopiedAt);
   database.close();
 
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });
@@ -143,9 +176,116 @@ test('migrates existing temporary entries to the 24-hour expiry policy', async (
   assert.equal(store.getLegacyStartupMode(), 'manual');
 });
 
+test('migrates and verifies legacy text and image data without deleting plaintext originals', async (t) => {
+  const userDataPath = await mkdtemp(
+    path.join(tmpdir(), 'clipstack-migration-'),
+  );
+  const legacyDatabasePath = path.join(userDataPath, 'clipstack.sqlite3');
+  const legacyImageDirectory = path.join(userDataPath, 'clipboard-images');
+  await mkdir(legacyImageDirectory);
+
+  const textItem = createTextItem(
+    'preserved legacy text',
+    '2026-12-23T10:00:00.000Z',
+  );
+  const imageBytes = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 3, 4);
+  const imageItem = createImageItem(imageBytes, '2026-12-23T10:01:00.000Z');
+  const legacyImageName = `${imageItem.hash}.${randomUUID()}.png`;
+  const legacyImagePath = path.join(legacyImageDirectory, legacyImageName);
+  await writeFile(legacyImagePath, imageBytes);
+
+  const legacyDatabase = new Database(legacyDatabasePath);
+  legacyDatabase.exec(`
+    CREATE TABLE clipboard_items (
+      hash TEXT PRIMARY KEY NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('text', 'image')),
+      text_content TEXT,
+      image_path TEXT,
+      last_copied_at TEXT NOT NULL,
+      expires_at TEXT,
+      is_pinned INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE app_preferences (
+      setting_key TEXT PRIMARY KEY NOT NULL,
+      value TEXT NOT NULL
+    );
+    PRAGMA user_version = 3;
+  `);
+  const insertLegacy = legacyDatabase.prepare(
+    `INSERT INTO clipboard_items
+      (hash, type, text_content, image_path, last_copied_at, expires_at, is_pinned)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  );
+  insertLegacy.run(
+    textItem.hash,
+    'text',
+    textItem.content,
+    null,
+    textItem.lastCopiedAt,
+    '2026-12-24T10:00:00.000Z',
+    0,
+  );
+  insertLegacy.run(
+    imageItem.hash,
+    'image',
+    null,
+    legacyImageName,
+    imageItem.lastCopiedAt,
+    null,
+    1,
+  );
+  legacyDatabase
+    .prepare('INSERT INTO app_preferences (setting_key, value) VALUES (?, ?)')
+    .run('startup_mode', 'semi-auto');
+  legacyDatabase.close();
+
+  let store = await createTestStore(userDataPath);
+  t.after(async () => {
+    store.close();
+    await rm(userDataPath, { recursive: true, force: true });
+  });
+
+  assert.deepEqual(await store.findByHash(textItem.hash), {
+    ...textItem,
+    expiresAt: '2026-12-24T10:00:00.000Z',
+    isPinned: false,
+  });
+  const migratedImage = await store.findByHash(imageItem.hash);
+  assert.ok(migratedImage && migratedImage.type === 'image');
+  assert.deepEqual(new Uint8Array(migratedImage.content), imageBytes);
+  assert.equal(migratedImage.expiresAt, null);
+  assert.equal(migratedImage.isPinned, true);
+  assert.equal(store.getLegacyStartupMode(), 'semi-auto');
+  assert.deepEqual(await readFile(legacyImagePath), Buffer.from(imageBytes));
+  assert.deepEqual(await readdir(legacyImageDirectory), [legacyImageName]);
+  assert.equal((await readdir(store.imageDirectory)).length, 1);
+
+  const [encryptedImageName] = await readdir(store.imageDirectory);
+  const encryptedImage = await readFile(
+    path.join(store.imageDirectory, encryptedImageName),
+  );
+  assert.equal(encryptedImage.subarray(0, 8).toString('ascii'), 'CLPIMG01');
+
+  store.close();
+  const encryptedDatabase = await readFile(store.databasePath);
+  assert.equal(
+    encryptedDatabase
+      .subarray(0, 16)
+      .equals(Buffer.from('SQLite format 3\0', 'ascii')),
+    false,
+  );
+  assert.deepEqual(await readFile(legacyImagePath), Buffer.from(imageBytes));
+  assert.equal(
+    (await readFile(legacyDatabasePath))
+      .subarray(0, 16)
+      .equals(Buffer.from('SQLite format 3\0', 'ascii')),
+    true,
+  );
+});
+
 test('retrieves history newest first with text, type, and date filters', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });
@@ -221,7 +361,7 @@ test('retrieves history newest first with text, type, and date filters', async (
 
 test('enforces unique hashes and removes images after failed database inserts', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });
@@ -242,12 +382,12 @@ test('enforces unique hashes and removes images after failed database inserts', 
 
   const filesAfterDuplicate = await readdir(store.imageDirectory);
   assert.deepEqual(filesAfterDuplicate, filesBeforeDuplicate);
-  assert.ok(filesAfterDuplicate.every((filename) => filename.endsWith('.png')));
+  assert.ok(filesAfterDuplicate.every((filename) => filename.endsWith('.csi')));
 });
 
 test('updates recency without changing the stored expiry', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });
@@ -270,7 +410,7 @@ test('updates recency without changing the stored expiry', async (t) => {
 
 test('pinning disables expiry, unpinning starts a fresh day, and expiration skips pins', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });
@@ -314,7 +454,7 @@ test('pinning disables expiry, unpinning starts a fresh day, and expiration skip
 test('expiry cleanup failures are diagnosed without failing history retrieval', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
   const diagnostics: Error[] = [];
-  const store = await PersistentClipboardStore.create(userDataPath, {
+  const store = await createTestStore(userDataPath, {
     onCleanupError: (error) => diagnostics.push(error),
   });
   t.after(async () => {
@@ -351,7 +491,7 @@ test('startup recovers only identifiable unreferenced image files and tolerates 
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
   const originalRemove = ImageFileStore.prototype.remove;
   let store: PersistentClipboardStore | null =
-    await PersistentClipboardStore.create(userDataPath);
+    await createTestStore(userDataPath);
   t.after(async () => {
     ImageFileStore.prototype.remove = originalRemove;
     store?.close();
@@ -376,7 +516,9 @@ test('startup recovers only identifiable unreferenced image files and tolerates 
   assert.ok(referencedFilename);
 
   store.close();
-  const database = new Database(path.join(userDataPath, 'clipstack.sqlite3'));
+  const database = openTestEncryptedDatabase(
+    path.join(userDataPath, 'clipstack.encrypted.sqlite3'),
+  );
   database
     .prepare('DELETE FROM clipboard_items WHERE hash = ?')
     .run(orphanItem.hash);
@@ -386,7 +528,7 @@ test('startup recovers only identifiable unreferenced image files and tolerates 
   const diagnostics: Error[] = [];
   const restoreRemove = failRemovalOf(orphanFilename);
   store = null;
-  const reopened = await PersistentClipboardStore.create(userDataPath, {
+  const reopened = await createTestStore(userDataPath, {
     onCleanupError: (error) => diagnostics.push(error),
   });
   store = reopened;
@@ -399,7 +541,7 @@ test('startup recovers only identifiable unreferenced image files and tolerates 
   restoreRemove();
 
   reopened.close();
-  store = await PersistentClipboardStore.create(userDataPath);
+  store = await createTestStore(userDataPath);
   const recoveredItem = await store.findByHash(referencedItem.hash);
   assert.ok(recoveredItem);
   assert.deepEqual(
@@ -411,7 +553,7 @@ test('startup recovers only identifiable unreferenced image files and tolerates 
 test('individual deletion succeeds and recovers when image cleanup fails', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
   const diagnostics: Error[] = [];
-  let store = await PersistentClipboardStore.create(userDataPath, {
+  let store = await createTestStore(userDataPath, {
     onCleanupError: (error) => diagnostics.push(error),
   });
   const originalRemove = ImageFileStore.prototype.remove;
@@ -438,13 +580,13 @@ test('individual deletion succeeds and recovers when image cleanup fails', async
 
   restoreRemove();
   store.close();
-  store = await PersistentClipboardStore.create(userDataPath);
+  store = await createTestStore(userDataPath);
   assert.deepEqual(await readdir(store.imageDirectory), []);
 });
 
 test('deletes an individual image and removes its file', async (t) => {
   const userDataPath = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
-  const store = await PersistentClipboardStore.create(userDataPath);
+  const store = await createTestStore(userDataPath);
   t.after(async () => {
     store.close();
     await rm(userDataPath, { recursive: true, force: true });

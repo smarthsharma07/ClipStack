@@ -1,5 +1,14 @@
-import Database from 'better-sqlite3';
-import { lstat, mkdir } from 'node:fs/promises';
+import Database from 'better-sqlite3-multiple-ciphers';
+import { randomUUID } from 'node:crypto';
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { hashClipboardContent } from './content-processor';
 import { ImageFileStore } from './image-file-store';
@@ -19,13 +28,19 @@ interface SchemaMigration {
 }
 
 interface PersistentClipboardStoreOptions {
+  encryptionKey: Uint8Array;
   onCleanupError?: (error: Error) => void;
 }
 
-const DATABASE_FILENAME = 'clipstack.sqlite3';
-const IMAGE_DIRECTORY_NAME = 'clipboard-images';
+const DATABASE_FILENAME = 'clipstack.encrypted.sqlite3';
+const IMAGE_DIRECTORY_NAME = 'clipboard-images-encrypted';
+const LEGACY_DATABASE_FILENAME = 'clipstack.sqlite3';
+const LEGACY_IMAGE_DIRECTORY_NAME = 'clipboard-images';
+const LEGACY_IMAGE_FILENAME_PATTERN = /^[a-f0-9]{64}\.[a-f0-9-]{36}\.png$/;
 const TEMPORARY_ENTRY_RETENTION_MS = 24 * 60 * 60 * 1000;
 const CURRENT_SCHEMA_VERSION = 3;
+const SQLCIPHER_PROFILE = "cipher='sqlcipher'";
+const SQLCIPHER_COMPATIBILITY = 'legacy=4';
 
 const MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -125,6 +140,349 @@ const readBoolean = (record: Record<string, unknown>, key: string): boolean => {
 const isMissingFileError = (error: unknown): error is NodeJS.ErrnoException =>
   error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
+const configureEncryptedDatabase = (
+  database: Database.Database,
+  key: Uint8Array,
+): void => {
+  database.pragma(SQLCIPHER_PROFILE);
+  database.pragma(SQLCIPHER_COMPATIBILITY);
+  database.key(Buffer.from(key));
+};
+
+const applyMigrations = (database: Database.Database): void => {
+  const versionRow: unknown = database.prepare('PRAGMA user_version').get();
+  if (!isRecord(versionRow) || typeof versionRow.user_version !== 'number') {
+    throw new Error('Could not read clipboard database schema version');
+  }
+
+  const currentVersion = versionRow.user_version;
+  if (currentVersion > CURRENT_SCHEMA_VERSION) {
+    throw new Error(
+      `Clipboard database version ${currentVersion} is newer than supported version ${CURRENT_SCHEMA_VERSION}`,
+    );
+  }
+
+  for (const migration of MIGRATIONS) {
+    if (migration.version <= currentVersion) {
+      continue;
+    }
+
+    database
+      .transaction(() => {
+        database.exec(migration.sql);
+        database
+          .prepare(
+            'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+          )
+          .run(migration.version, new Date().toISOString());
+        database.pragma(`user_version = ${migration.version}`);
+      })
+      .immediate();
+  }
+};
+
+const readFilePrefix = async (filePath: string): Promise<Buffer | null> => {
+  let file: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    file = await open(filePath, 'r');
+    const prefix = Buffer.alloc(16);
+    const { bytesRead } = await file.read(prefix, 0, prefix.length, 0);
+    return prefix.subarray(0, bytesRead);
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return null;
+    }
+    throw error;
+  } finally {
+    await file?.close();
+  }
+};
+
+const isPlainSQLiteFile = (prefix: Buffer | null): boolean =>
+  prefix?.equals(Buffer.from('SQLite format 3\0', 'ascii')) ?? false;
+
+const hasLegacyImageFiles = async (userDataPath: string): Promise<boolean> => {
+  try {
+    const entries = await readdir(
+      path.join(userDataPath, LEGACY_IMAGE_DIRECTORY_NAME),
+      { withFileTypes: true },
+    );
+    return entries.some(
+      (entry) =>
+        entry.isFile() && LEGACY_IMAGE_FILENAME_PATTERN.test(entry.name),
+    );
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return false;
+    }
+    throw error;
+  }
+};
+
+const migrateLegacyDatabase = async (
+  userDataPath: string,
+  encryptionKey: Uint8Array,
+  onCleanupError: (error: Error) => void,
+): Promise<void> => {
+  const legacyDatabasePath = path.join(userDataPath, LEGACY_DATABASE_FILENAME);
+  const legacyImageDirectory = path.join(
+    userDataPath,
+    LEGACY_IMAGE_DIRECTORY_NAME,
+  );
+  const databasePath = path.join(userDataPath, DATABASE_FILENAME);
+  const imageDirectory = path.join(userDataPath, IMAGE_DIRECTORY_NAME);
+  const migrationId = randomUUID();
+  const stagedDatabasePath = `${databasePath}.${migrationId}.migration.tmp`;
+  const stagedImageDirectory = `${imageDirectory}.${migrationId}.migration`;
+  const stagingImages = new ImageFileStore(stagedImageDirectory, encryptionKey);
+  const publishedImages: string[] = [];
+  let source: Database.Database | null = null;
+  let target: Database.Database | null = null;
+
+  try {
+    source = new Database(legacyDatabasePath, {
+      readonly: true,
+      fileMustExist: true,
+    });
+    const sourceVersion: unknown = source.pragma('user_version', {
+      simple: true,
+    });
+    if (
+      typeof sourceVersion !== 'number' ||
+      sourceVersion < 1 ||
+      sourceVersion > CURRENT_SCHEMA_VERSION
+    ) {
+      throw new Error('Unsupported legacy clipboard database version');
+    }
+
+    const tableRows: unknown[] = source.pragma(
+      'table_info(clipboard_items)',
+    ) as unknown[];
+    if (!tableRows.some((row) => isRecord(row) && row.name === 'hash')) {
+      throw new Error('Legacy clipboard database is missing its history table');
+    }
+    const hasPinnedColumn = tableRows.some(
+      (row) => isRecord(row) && row.name === 'is_pinned',
+    );
+    const preferenceTable: unknown = source
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_preferences'",
+      )
+      .get();
+
+    await stagingImages.initialize();
+    target = new Database(stagedDatabasePath);
+    configureEncryptedDatabase(target, encryptionKey);
+    applyMigrations(target);
+
+    const insertText = target.prepare<
+      [string, string, string, string | null, number],
+      unknown
+    >(`
+      INSERT INTO clipboard_items
+        (hash, type, text_content, image_path, last_copied_at, expires_at, is_pinned)
+      VALUES (?, 'text', ?, NULL, ?, ?, ?)
+    `);
+    const insertImage = target.prepare<
+      [string, string, string, string | null, number],
+      unknown
+    >(`
+      INSERT INTO clipboard_items
+        (hash, type, text_content, image_path, last_copied_at, expires_at, is_pinned)
+      VALUES (?, 'image', NULL, ?, ?, ?, ?)
+    `);
+    const rows: IterableIterator<unknown> = source
+      .prepare<[], unknown>(`
+        SELECT hash, type, text_content, image_path, last_copied_at,
+          expires_at, ${hasPinnedColumn ? 'is_pinned' : '0 AS is_pinned'}
+        FROM clipboard_items
+        ORDER BY hash
+      `)
+      .iterate();
+
+    for (const value of rows) {
+      if (!isRecord(value)) {
+        throw new Error('Invalid legacy clipboard database row');
+      }
+      const hash = readString(value, 'hash');
+      const type = readString(value, 'type');
+      const lastCopiedAt = readString(value, 'last_copied_at');
+      const isPinned = readBoolean(value, 'is_pinned');
+      const storedExpiry = readNullableString(value, 'expires_at');
+      const expiresAt =
+        storedExpiry === null && !isPinned
+          ? expiresAfterRetention(lastCopiedAt)
+          : storedExpiry;
+
+      if (type === 'text') {
+        const content = readNullableString(value, 'text_content');
+        if (
+          content === null ||
+          readNullableString(value, 'image_path') !== null ||
+          hashClipboardContent({ type, content }) !== hash
+        ) {
+          throw new Error('Legacy clipboard text failed integrity validation');
+        }
+        insertText.run(
+          hash,
+          content,
+          lastCopiedAt,
+          expiresAt,
+          isPinned ? 1 : 0,
+        );
+        continue;
+      }
+
+      const legacyImagePath = readNullableString(value, 'image_path');
+      if (
+        type !== 'image' ||
+        readNullableString(value, 'text_content') !== null ||
+        legacyImagePath === null ||
+        path.basename(legacyImagePath) !== legacyImagePath ||
+        !LEGACY_IMAGE_FILENAME_PATTERN.test(legacyImagePath)
+      ) {
+        throw new Error('Invalid legacy clipboard image reference');
+      }
+
+      const png = await readFile(
+        path.join(legacyImageDirectory, legacyImagePath),
+      );
+      if (hashClipboardContent({ type: 'image', content: png }) !== hash) {
+        throw new Error('Legacy clipboard image failed integrity validation');
+      }
+      const imagePath = await stagingImages.write(png);
+      try {
+        insertImage.run(
+          hash,
+          imagePath,
+          lastCopiedAt,
+          expiresAt,
+          isPinned ? 1 : 0,
+        );
+      } catch (error) {
+        await stagingImages.remove(imagePath);
+        throw error;
+      }
+    }
+
+    if (isRecord(preferenceTable)) {
+      const preferences: unknown[] = source
+        .prepare<[], unknown>(
+          'SELECT setting_key, value FROM app_preferences ORDER BY setting_key',
+        )
+        .all();
+      const insertPreference = target.prepare<[string, string], unknown>(`
+        INSERT OR REPLACE INTO app_preferences (setting_key, value)
+        VALUES (?, ?)
+      `);
+      const copyPreferences = target.transaction(() => {
+        for (const row of preferences) {
+          if (!isRecord(row)) {
+            throw new Error('Invalid legacy clipboard preference');
+          }
+          insertPreference.run(
+            readString(row, 'setting_key'),
+            readString(row, 'value'),
+          );
+        }
+      });
+      copyPreferences.immediate();
+    }
+
+    if (target.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error('Encrypted clipboard migration failed integrity check');
+    }
+    const verifyRows: unknown[] = target
+      .prepare<[], unknown>(
+        'SELECT hash, type, text_content, image_path FROM clipboard_items ORDER BY hash',
+      )
+      .all();
+    for (const value of verifyRows) {
+      if (!isRecord(value)) {
+        throw new Error('Invalid encrypted clipboard migration row');
+      }
+      const hash = readString(value, 'hash');
+      const type = readString(value, 'type');
+      if (type === 'text') {
+        const content = readNullableString(value, 'text_content');
+        if (
+          content === null ||
+          hashClipboardContent({ type, content }) !== hash
+        ) {
+          throw new Error(
+            'Encrypted clipboard migration text verification failed',
+          );
+        }
+      } else if (type === 'image') {
+        const imagePath = readNullableString(value, 'image_path');
+        if (imagePath === null) {
+          throw new Error(
+            'Encrypted clipboard migration image path is missing',
+          );
+        }
+        const content = await stagingImages.read(imagePath);
+        if (hashClipboardContent({ type, content }) !== hash) {
+          throw new Error(
+            'Encrypted clipboard migration image verification failed',
+          );
+        }
+      } else {
+        throw new Error('Unsupported encrypted clipboard migration content');
+      }
+    }
+
+    target.pragma('journal_mode = DELETE');
+    target.close();
+    target = null;
+    source.close();
+    source = null;
+    stagingImages.close();
+
+    await mkdir(imageDirectory, { recursive: true });
+    for (const filename of await stagingImages.listStoredImages()) {
+      await rename(
+        path.join(stagedImageDirectory, filename),
+        path.join(imageDirectory, filename),
+      );
+      publishedImages.push(filename);
+    }
+    await rename(stagedDatabasePath, databasePath);
+    await rm(stagedImageDirectory, { recursive: true, force: true });
+  } catch (error) {
+    source?.close();
+    target?.close();
+    stagingImages.close();
+    for (const filename of publishedImages) {
+      try {
+        await rm(path.join(imageDirectory, filename), { force: true });
+      } catch (cleanupError) {
+        onCleanupError(
+          new Error(
+            'Unable to remove an incomplete encrypted migration image',
+            {
+              cause: cleanupError,
+            },
+          ),
+        );
+      }
+    }
+    await rm(stagedDatabasePath, { force: true }).catch(onCleanupError);
+    await rm(`${stagedDatabasePath}-wal`, { force: true }).catch(
+      onCleanupError,
+    );
+    await rm(`${stagedDatabasePath}-shm`, { force: true }).catch(
+      onCleanupError,
+    );
+    await rm(`${stagedDatabasePath}-journal`, { force: true }).catch(
+      onCleanupError,
+    );
+    await rm(stagedImageDirectory, { recursive: true, force: true }).catch(
+      onCleanupError,
+    );
+    throw error;
+  }
+};
+
 const expiresAfterRetention = (timestamp: string): string => {
   const time = Date.parse(timestamp);
 
@@ -141,6 +499,8 @@ const escapeLikeQuery = (query: string): string =>
 export class PersistentClipboardStore implements ClipboardHistoryStore {
   readonly databasePath: string;
   readonly imageDirectory: string;
+  readonly legacyDatabasePath: string;
+  readonly legacyImageDirectory: string;
 
   private readonly database: Database.Database;
   private readonly imageFiles: ImageFileStore;
@@ -191,14 +551,51 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
 
   static async create(
     userDataPath: string,
-    options: PersistentClipboardStoreOptions = {},
+    options: PersistentClipboardStoreOptions,
   ): Promise<PersistentClipboardStore> {
+    if (options.encryptionKey.byteLength !== 32) {
+      throw new TypeError('Clipboard database key must be 32 bytes');
+    }
     await mkdir(userDataPath, { recursive: true });
     const onCleanupError =
       options.onCleanupError ??
       ((error: Error) =>
         console.error('Clipboard image cleanup pending', error));
-    const store = new PersistentClipboardStore(userDataPath, onCleanupError);
+    const databasePath = path.join(userDataPath, DATABASE_FILENAME);
+    const currentPrefix = await readFilePrefix(databasePath);
+    if (isPlainSQLiteFile(currentPrefix)) {
+      throw new Error(
+        'Plaintext data was found at the encrypted database path; preserve it for recovery',
+      );
+    }
+    if (currentPrefix === null) {
+      const legacyDatabasePath = path.join(
+        userDataPath,
+        LEGACY_DATABASE_FILENAME,
+      );
+      const legacyPrefix = await readFilePrefix(legacyDatabasePath);
+      if (legacyPrefix !== null && !isPlainSQLiteFile(legacyPrefix)) {
+        throw new Error(
+          'The legacy clipboard database is not a recognized SQLite file',
+        );
+      }
+      if (isPlainSQLiteFile(legacyPrefix)) {
+        await migrateLegacyDatabase(
+          userDataPath,
+          options.encryptionKey,
+          onCleanupError,
+        );
+      } else if (await hasLegacyImageFiles(userDataPath)) {
+        throw new Error(
+          'Legacy clipboard images exist without their database; preserve them for recovery',
+        );
+      }
+    }
+    const store = new PersistentClipboardStore(
+      userDataPath,
+      options.encryptionKey,
+      onCleanupError,
+    );
 
     try {
       await store.imageFiles.initialize();
@@ -212,16 +609,24 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
 
   private constructor(
     userDataPath: string,
+    encryptionKey: Uint8Array,
     onCleanupError: (error: Error) => void,
   ) {
     this.databasePath = path.join(userDataPath, DATABASE_FILENAME);
     this.imageDirectory = path.join(userDataPath, IMAGE_DIRECTORY_NAME);
-    this.imageFiles = new ImageFileStore(this.imageDirectory);
+    this.legacyDatabasePath = path.join(userDataPath, LEGACY_DATABASE_FILENAME);
+    this.legacyImageDirectory = path.join(
+      userDataPath,
+      LEGACY_IMAGE_DIRECTORY_NAME,
+    );
+    this.imageFiles = new ImageFileStore(this.imageDirectory, encryptionKey);
     this.onCleanupError = onCleanupError;
     this.database = new Database(this.databasePath);
 
     try {
-      this.migrate();
+      configureEncryptedDatabase(this.database, encryptionKey);
+      this.database.pragma('journal_mode = WAL');
+      applyMigrations(this.database);
     } catch (error) {
       this.database.close();
       throw error;
@@ -415,7 +820,7 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
     }
 
     await this.imageFiles.initialize();
-    const imagePath = await this.imageFiles.write(item.hash, item.content);
+    const imagePath = await this.imageFiles.write(item.content);
 
     try {
       this.runTransaction(() => {
@@ -664,9 +1069,7 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
         referenceCount = referenceRow.reference_count;
       }
       const imageBytes =
-        imagePath === null ||
-        !imagePath.startsWith(`${hash}.`) ||
-        referenceCount !== 1
+        imagePath === null || referenceCount !== 1
           ? 0
           : (imageSizes.get(imagePath) ?? 0);
       candidates.push({
@@ -749,10 +1152,46 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
     });
   }
 
+  async hasLegacyPlaintextData(): Promise<boolean> {
+    return (
+      isPlainSQLiteFile(await readFilePrefix(this.legacyDatabasePath)) ||
+      (await hasLegacyImageFiles(path.dirname(this.legacyDatabasePath)))
+    );
+  }
+
+  async removeLegacyPlaintextData(): Promise<void> {
+    const prefix = await readFilePrefix(this.legacyDatabasePath);
+    if (isPlainSQLiteFile(prefix)) {
+      await rm(this.legacyDatabasePath);
+      for (const suffix of ['-wal', '-shm', '-journal']) {
+        await rm(`${this.legacyDatabasePath}${suffix}`, { force: true });
+      }
+    }
+
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = await readdir(this.legacyImageDirectory, {
+        withFileTypes: true,
+      });
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        return;
+      }
+      throw error;
+    }
+
+    for (const entry of entries) {
+      if (entry.isFile() && LEGACY_IMAGE_FILENAME_PATTERN.test(entry.name)) {
+        await rm(path.join(this.legacyImageDirectory, entry.name));
+      }
+    }
+  }
+
   close(): void {
     if (this.database.open) {
       this.database.close();
     }
+    this.imageFiles.close();
   }
 
   private async removeDeletedImages(imagePaths: string[]): Promise<void> {
@@ -827,42 +1266,6 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
         `Clipboard image cleanup pending for ${targetPath}`,
       ),
     );
-  }
-
-  private migrate(): void {
-    const versionRow: unknown = this.database
-      .prepare('PRAGMA user_version')
-      .get();
-
-    if (!isRecord(versionRow) || typeof versionRow.user_version !== 'number') {
-      throw new Error('Could not read clipboard database schema version');
-    }
-
-    const currentVersion = versionRow.user_version;
-
-    if (currentVersion > CURRENT_SCHEMA_VERSION) {
-      throw new Error(
-        `Clipboard database version ${currentVersion} is newer than supported version ${CURRENT_SCHEMA_VERSION}`,
-      );
-    }
-
-    for (const migration of MIGRATIONS) {
-      if (migration.version <= currentVersion) {
-        continue;
-      }
-
-      this.database
-        .transaction(() => {
-          this.database.exec(migration.sql);
-          this.database
-            .prepare(
-              'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
-            )
-            .run(migration.version, new Date().toISOString());
-          this.database.pragma(`user_version = ${migration.version}`);
-        })
-        .immediate();
-    }
   }
 
   private runTransaction(operation: () => void): void {

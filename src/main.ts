@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   ClipboardItem,
   clipboard,
+  dialog,
   globalShortcut,
   ipcMain,
   Menu,
@@ -29,6 +30,11 @@ import type {
 } from './main/clipboard/clipboard-types';
 import { PersistentClipboardStore } from './main/clipboard/persistent-clipboard-store';
 import { StorageQuotaManager } from './main/storage/storage-quota-manager';
+import {
+  hasEncryptedStoreArtifacts,
+  LocalKeyStore,
+} from './main/security/local-key-store';
+import { SafeStorageKeyProtector } from './main/security/safe-storage-key-protector';
 import {
   MAX_NORMAL_QUOTA_BYTES,
   MIN_NORMAL_QUOTA_BYTES,
@@ -164,6 +170,7 @@ let mainWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let startupMode: StartupMode = 'manual';
 let appSettings: AppSettings | null = null;
+let localKeyStore: LocalKeyStore | null = null;
 let monitoringLifecycle: MonitoringLifecycle | null = null;
 let storageQuotaManager: StorageQuotaManager | null = null;
 let storageState: StorageState = 'normal';
@@ -623,15 +630,61 @@ app
       return;
     }
 
-    const store = await PersistentClipboardStore.create(
-      app.getPath('userData'),
-    );
+    const userDataPath = app.getPath('userData');
+    localKeyStore = await LocalKeyStore.create(userDataPath, {
+      protector: new SafeStorageKeyProtector(),
+      hasEncryptedData: await hasEncryptedStoreArtifacts(userDataPath),
+    });
+    const encryptionKey = localKeyStore.getKey();
+    let store: PersistentClipboardStore;
+    try {
+      store = await PersistentClipboardStore.create(userDataPath, {
+        encryptionKey,
+        onCleanupError: reportLifecycleError,
+      });
+    } finally {
+      encryptionKey.fill(0);
+    }
     clipboardStore = store;
-    appSettings = await AppSettings.create(app.getPath('userData'), {
+    appSettings = await AppSettings.create(userDataPath, {
       getLegacyStartupMode: () => store.getLegacyStartupMode(),
       clearLegacyStartupMode: () => store.clearLegacyStartupMode(),
       onError: reportLifecycleError,
     });
+    if (
+      (await store.hasLegacyPlaintextData()) &&
+      appSettings.getLegacyPlaintextDisposition() === 'pending'
+    ) {
+      const choice = await dialog.showMessageBox({
+        type: 'warning',
+        title: 'Plaintext clipboard data remains',
+        message:
+          'ClipStack has verified the encrypted copy of your clipboard history.',
+        detail:
+          'The original database and image files are still unencrypted. Removing them reduces exposure, but file deletion cannot guarantee secure erasure on SSDs. You can keep the originals or remove the recognized legacy files now.',
+        buttons: ['Keep originals', 'Remove plaintext originals'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (choice.response === 1) {
+        try {
+          await store.removeLegacyPlaintextData();
+          await appSettings.setLegacyPlaintextDisposition('removed');
+        } catch (error) {
+          reportLifecycleError(error);
+          await dialog.showMessageBox({
+            type: 'error',
+            title: 'Could not remove all plaintext originals',
+            message:
+              'The encrypted history is available, but some original files may remain.',
+            detail:
+              'ClipStack will preserve them and ask again after restart. No encrypted history was removed.',
+          });
+        }
+      } else {
+        await appSettings.setLegacyPlaintextDisposition('kept');
+      }
+    }
     startupMode = appSettings.getStartupMode();
     if (process.platform === 'win32') {
       try {
@@ -718,6 +771,7 @@ app.on('will-quit', () => {
   storageQuotaManager?.stop();
   tray?.destroy();
   clipboardStore?.close();
+  localKeyStore?.close();
 });
 
 app.on('window-all-closed', () => {

@@ -11,11 +11,13 @@ import {
 } from './storage/storage-types';
 
 const SETTINGS_FILENAME = 'settings.json';
+export type LegacyPlaintextDisposition = 'pending' | 'kept' | 'removed';
 
 interface AppSettingsData {
   startupMode: StartupMode;
   normalQuotaBytes: number;
   recoveryThresholdBytes: number;
+  legacyPlaintextDisposition: LegacyPlaintextDisposition;
 }
 
 interface AppSettingsOptions {
@@ -29,6 +31,11 @@ const isPositiveSafeInteger = (value: unknown): value is number =>
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isLegacyPlaintextDisposition = (
+  value: unknown,
+): value is LegacyPlaintextDisposition =>
+  value === 'pending' || value === 'kept' || value === 'removed';
 
 const parseSettings = (
   value: unknown,
@@ -49,12 +56,17 @@ const parseSettings = (
     value.recoveryThresholdBytes === undefined
       ? DEFAULT_RECOVERY_THRESHOLD_BYTES
       : value.recoveryThresholdBytes;
+  const legacyPlaintextDisposition =
+    value.legacyPlaintextDisposition === undefined
+      ? 'pending'
+      : value.legacyPlaintextDisposition;
   if (
     !isPositiveSafeInteger(normalQuotaBytes) ||
     normalQuotaBytes < MIN_NORMAL_QUOTA_BYTES ||
     normalQuotaBytes > MAX_NORMAL_QUOTA_BYTES ||
     !isPositiveSafeInteger(recoveryThresholdBytes) ||
-    recoveryThresholdBytes > MAX_NORMAL_QUOTA_BYTES
+    recoveryThresholdBytes > MAX_NORMAL_QUOTA_BYTES ||
+    !isLegacyPlaintextDisposition(legacyPlaintextDisposition)
   ) {
     throw new TypeError('Invalid ClipStack storage settings');
   }
@@ -64,10 +76,12 @@ const parseSettings = (
       startupMode: value.startupMode,
       normalQuotaBytes,
       recoveryThresholdBytes,
+      legacyPlaintextDisposition,
     },
     needsRewrite:
       value.normalQuotaBytes === undefined ||
-      value.recoveryThresholdBytes === undefined,
+      value.recoveryThresholdBytes === undefined ||
+      value.legacyPlaintextDisposition === undefined,
   };
 };
 
@@ -99,6 +113,7 @@ export class AppSettings {
     startupMode: 'manual',
     normalQuotaBytes: DEFAULT_NORMAL_QUOTA_BYTES,
     recoveryThresholdBytes: DEFAULT_RECOVERY_THRESHOLD_BYTES,
+    legacyPlaintextDisposition: 'pending',
   };
 
   getStartupMode(): StartupMode {
@@ -137,6 +152,23 @@ export class AppSettings {
 
   getRecoveryThresholdBytes(): number {
     return this.currentSettings.recoveryThresholdBytes;
+  }
+
+  getLegacyPlaintextDisposition(): LegacyPlaintextDisposition {
+    return this.currentSettings.legacyPlaintextDisposition;
+  }
+
+  async setLegacyPlaintextDisposition(
+    disposition: LegacyPlaintextDisposition,
+  ): Promise<void> {
+    if (!isLegacyPlaintextDisposition(disposition)) {
+      throw new TypeError('Invalid legacy plaintext disposition');
+    }
+
+    await this.updateSettings((settings) => ({
+      ...settings,
+      legacyPlaintextDisposition: disposition,
+    }));
   }
 
   async setRecoveryThresholdBytes(bytes: number): Promise<void> {
@@ -210,6 +242,7 @@ export class AppSettings {
       startupMode: 'manual',
       normalQuotaBytes: DEFAULT_NORMAL_QUOTA_BYTES,
       recoveryThresholdBytes: DEFAULT_RECOVERY_THRESHOLD_BYTES,
+      legacyPlaintextDisposition: 'pending',
     };
     try {
       await this.write(this.currentSettings);

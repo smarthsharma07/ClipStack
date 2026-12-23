@@ -8,28 +8,40 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
+import { decryptImage, encryptImage } from '../security/encrypted-image';
 
-const IMAGE_FILENAME_PATTERN = /^[a-f0-9]{64}\.[a-f0-9-]{36}\.png$/;
+const IMAGE_FILENAME_PATTERN = /^image-[a-f0-9-]{36}\.csi$/;
 
 export class ImageFileStore {
-  constructor(readonly directory: string) {}
+  private readonly key: Buffer;
+
+  constructor(
+    readonly directory: string,
+    key: Uint8Array,
+  ) {
+    if (key.byteLength !== 32) {
+      throw new TypeError('Clipboard image key must be 32 bytes');
+    }
+    this.key = Buffer.from(key);
+  }
 
   async initialize(): Promise<void> {
     await mkdir(this.directory, { recursive: true });
   }
 
-  async write(hash: string, png: Uint8Array): Promise<string> {
-    if (!/^[a-f0-9]{64}$/.test(hash)) {
-      throw new TypeError('Image hash must be a SHA-256 hex digest');
-    }
-
+  async write(png: Uint8Array): Promise<string> {
     const id = randomUUID();
-    const filename = `${hash}.${id}.png`;
-    const temporaryPath = path.join(this.directory, `.${hash}.${id}.tmp`);
+    const filename = `image-${id}.csi`;
+    const temporaryPath = path.join(this.directory, `.${id}.tmp`);
     const finalPath = path.join(this.directory, filename);
+    const encrypted = encryptImage(png, this.key);
 
     try {
-      await writeFile(temporaryPath, png, { flag: 'wx' });
+      await writeFile(temporaryPath, encrypted, { flag: 'wx' });
+      const written = await readFile(temporaryPath);
+      if (!decryptImage(written, this.key).equals(Buffer.from(png))) {
+        throw new Error('Clipboard image verification failed');
+      }
       await rename(temporaryPath, finalPath);
       return filename;
     } catch (error) {
@@ -47,11 +59,15 @@ export class ImageFileStore {
   }
 
   async read(filename: string): Promise<Uint8Array> {
-    return readFile(this.getPath(filename));
+    return decryptImage(await readFile(this.getPath(filename)), this.key);
   }
 
   async remove(filename: string): Promise<void> {
     await rm(this.getPath(filename), { force: true });
+  }
+
+  close(): void {
+    this.key.fill(0);
   }
 
   async listStoredImages(): Promise<string[]> {
