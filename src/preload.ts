@@ -1,3 +1,17 @@
-// oxlint-disable eslint-plugin-unicorn/no-empty-file
-// See the Electron documentation for details on how to use preload scripts:
-// https://www.electronjs.org/docs/latest/tutorial/process-model#preload-scripts
+import { contextBridge, ipcRenderer } from 'electron';
+
+const clipStackApi: Window['clipStack'] = {
+  async getElectronVersion(): Promise<string> {
+    const version: unknown = await ipcRenderer.invoke(
+      'app:get-electron-version',
+    );
+
+    if (typeof version !== 'string' || version.length === 0) {
+      throw new TypeError('Invalid Electron version response');
+    }
+
+    return version;
+  },
+};
+
+contextBridge.exposeInMainWorld('clipStack', clipStackApi);

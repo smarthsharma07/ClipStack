@@ -1,2 +1,11 @@
 /// <reference types="@electron-forge/plugin-vite/forge-vite-env" />
-declare module '*.css';
+
+export {};
+
+declare global {
+  interface Window {
+    clipStack: {
+      getElectronVersion: () => Promise<string>;
+    };
+  }
+}

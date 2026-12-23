@@ -1,11 +1,54 @@
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, ipcMain } from 'electron';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import started from 'electron-squirrel-startup';
+import type { IpcMainInvokeEvent } from 'electron';
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
   app.quit();
 }
+
+const getMainWindowHtmlPath = () =>
+  path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`);
+
+const isTrustedRenderer = (event: IpcMainInvokeEvent): boolean => {
+  const senderFrame = event.senderFrame;
+
+  if (
+    !senderFrame ||
+    senderFrame !== event.sender.mainFrame ||
+    !URL.canParse(senderFrame.url)
+  ) {
+    return false;
+  }
+
+  const senderUrl = new URL(senderFrame.url);
+  const packagedRendererUrl = pathToFileURL(getMainWindowHtmlPath()).href;
+
+  if (senderUrl.href === packagedRendererUrl) {
+    return true;
+  }
+
+  return (
+    MAIN_WINDOW_VITE_DEV_SERVER_URL !== undefined &&
+    senderUrl.origin === new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL).origin
+  );
+};
+
+ipcMain.handle('app:get-electron-version', (event, ...args: unknown[]) => {
+  if (!isTrustedRenderer(event)) {
+    throw new Error(
+      'Electron version can only be requested by the app renderer',
+    );
+  }
+
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+
+  return process.versions.electron;
+});
 
 const createWindow = () => {
   // Create the browser window.
@@ -16,6 +59,7 @@ const createWindow = () => {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
     },
   });
 
@@ -23,9 +67,7 @@ const createWindow = () => {
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
   } else {
-    mainWindow.loadFile(
-      path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`),
-    );
+    mainWindow.loadFile(getMainWindowHtmlPath());
   }
 
   // Open the DevTools.
