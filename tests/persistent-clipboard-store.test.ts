@@ -87,14 +87,14 @@ test('reopens the database and recovers persisted text and image content', async
   assert.equal(storedImage.lastCopiedAt, imageItem.lastCopiedAt);
 
   const schema = new Database(store.databasePath, { readonly: true });
-  assert.equal(schema.pragma('user_version', { simple: true }), 2);
+  assert.equal(schema.pragma('user_version', { simple: true }), 3);
   assert.deepEqual(
     schema
       .prepare<[], { version: number }>(
         'SELECT version FROM schema_migrations ORDER BY version',
       )
       .all(),
-    [{ version: 1 }, { version: 2 }],
+    [{ version: 1 }, { version: 2 }, { version: 3 }],
   );
   schema.close();
 });
@@ -140,6 +140,7 @@ test('migrates existing temporary entries to the 24-hour expiry policy', async (
   assert.ok(migrated);
   assert.equal(migrated.expiresAt, '2026-12-24T10:00:00.000Z');
   assert.equal(migrated.isPinned, false);
+  assert.equal(store.getLegacyStartupMode(), 'manual');
 });
 
 test('retrieves history newest first with text, type, and date filters', async (t) => {

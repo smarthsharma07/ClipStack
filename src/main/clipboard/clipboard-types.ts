@@ -27,6 +27,18 @@ export interface ClipboardHistoryFilters {
   toDate: string;
 }
 
+export type StartupMode = 'automatic' | 'semi-auto' | 'manual';
+
+export type MonitoringStatus =
+  | { isPaused: false; reason: null }
+  | {
+      isPaused: true;
+      reason: 'user' | 'system-locked' | 'semi-auto';
+    };
+
+export const isStartupMode = (value: unknown): value is StartupMode =>
+  value === 'automatic' || value === 'semi-auto' || value === 'manual';
+
 export interface ClipboardReader {
   read(): ClipboardContent | null | Promise<ClipboardContent | null>;
 }

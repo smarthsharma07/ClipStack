@@ -3,26 +3,58 @@ import {
   BrowserWindow,
   ClipboardItem,
   clipboard,
+  globalShortcut,
   ipcMain,
+  Menu,
+  nativeImage,
+  powerMonitor,
+  screen,
+  Tray,
 } from 'electron';
+import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import started from 'electron-squirrel-startup';
-import type { IpcMainInvokeEvent } from 'electron';
+import { AppSettings } from './main/app-settings';
 import { ClipboardMonitor } from './main/clipboard/clipboard-monitor';
 import { electronClipboardReader } from './main/clipboard/electron-clipboard-reader';
+import {
+  isStartupMode,
+  parseClipboardHistoryFilters,
+} from './main/clipboard/clipboard-types';
+import type {
+  MonitoringStatus,
+  StartupMode,
+} from './main/clipboard/clipboard-types';
 import { PersistentClipboardStore } from './main/clipboard/persistent-clipboard-store';
-import { parseClipboardHistoryFilters } from './main/clipboard/clipboard-types';
+import {
+  applyWindowsStartupRegistration,
+  MonitoringLifecycle,
+  registerGlobalShortcut,
+  SingleInstanceLifecycle,
+} from './main/lifecycle';
 
 const EXPIRY_SWEEP_INTERVAL_MS = 60 * 1000;
+const TRAY_ICON_FILENAME = 'clipstack-tray.png';
 
-// Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
   app.quit();
 }
 
+const singleInstance = started
+  ? null
+  : SingleInstanceLifecycle.acquire(app, showMainWindow);
+
 const getMainWindowHtmlPath = () =>
   path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`);
+
+const isAllowedPanelQuery = (searchParams: URLSearchParams): boolean => {
+  const entries = Array.from(searchParams.entries());
+  return (
+    entries.length === 0 ||
+    (entries.length === 1 && entries[0][0] === 'panel' && entries[0][1] === '1')
+  );
+};
 
 const isTrustedRenderer = (event: IpcMainInvokeEvent): boolean => {
   const senderFrame = event.senderFrame;
@@ -36,15 +68,25 @@ const isTrustedRenderer = (event: IpcMainInvokeEvent): boolean => {
   }
 
   const senderUrl = new URL(senderFrame.url);
-  const packagedRendererUrl = pathToFileURL(getMainWindowHtmlPath()).href;
-
-  if (senderUrl.href === packagedRendererUrl) {
-    return true;
+  if (!isAllowedPanelQuery(senderUrl.searchParams) || senderUrl.hash !== '') {
+    return false;
   }
 
+  if (senderUrl.protocol === 'file:') {
+    return (
+      path.resolve(fileURLToPath(senderUrl)) ===
+      path.resolve(getMainWindowHtmlPath())
+    );
+  }
+
+  if (!MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    return false;
+  }
+
+  const devServerUrl = new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
   return (
-    MAIN_WINDOW_VITE_DEV_SERVER_URL !== undefined &&
-    senderUrl.origin === new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL).origin
+    senderUrl.origin === devServerUrl.origin &&
+    senderUrl.pathname === devServerUrl.pathname
   );
 };
 
@@ -56,13 +98,27 @@ const assertTrustedRenderer = (event: IpcMainInvokeEvent): void => {
 
 const registerTrustedHandler = (
   channel: string,
-  handler: (...args: unknown[]) => unknown | Promise<unknown>,
+  handler: (
+    event: IpcMainInvokeEvent,
+    ...args: unknown[]
+  ) => unknown | Promise<unknown>,
 ): void => {
   ipcMain.handle(channel, async (event, ...args: unknown[]) => {
     assertTrustedRenderer(event);
-    return handler(...args);
+    return handler(event, ...args);
   });
 };
+
+let clipboardStore: PersistentClipboardStore | null = null;
+let clipboardMonitor: ClipboardMonitor | null = null;
+let expirySweepTimer: ReturnType<typeof setInterval> | null = null;
+let tray: Tray | null = null;
+let mainWindow: BrowserWindow | null = null;
+let panelWindow: BrowserWindow | null = null;
+let startupMode: StartupMode = 'manual';
+let appSettings: AppSettings | null = null;
+let monitoringLifecycle: MonitoringLifecycle | null = null;
+let isQuitting = false;
 
 const getClipboardStore = (): PersistentClipboardStore => {
   if (!clipboardStore) {
@@ -80,43 +136,298 @@ const assertHash = (value: unknown): string => {
   return value;
 };
 
-registerTrustedHandler('app:get-electron-version', (...args) => {
+const getMonitoringStatus = (): MonitoringStatus => {
+  if (!monitoringLifecycle) {
+    return { isPaused: false, reason: null };
+  }
+  return monitoringLifecycle.getStatus();
+};
+
+const updateTrayMenu = (): void => {
+  if (!tray) {
+    return;
+  }
+
+  const status = getMonitoringStatus();
+  const template: MenuItemConstructorOptions[] = [
+    { label: 'Open ClipStack', click: showMainWindow },
+    { label: 'Open quick paste', click: showPanel },
+    { type: 'separator' },
+    {
+      label: status.isPaused ? 'Resume monitoring' : 'Pause monitoring',
+      enabled: status.reason !== 'system-locked',
+      click: () => {
+        void setMonitoringPaused(!status.isPaused).catch(reportLifecycleError);
+      },
+    },
+    {
+      label: 'Start with Windows',
+      submenu: [
+        {
+          label: 'Automatic — start and monitor',
+          type: 'radio',
+          checked: startupMode === 'automatic',
+          click: () =>
+            void updateStartupMode('automatic').catch(reportLifecycleError),
+        },
+        {
+          label: 'Semi-auto — start paused',
+          type: 'radio',
+          checked: startupMode === 'semi-auto',
+          click: () =>
+            void updateStartupMode('semi-auto').catch(reportLifecycleError),
+        },
+        {
+          label: 'Manual — do not start at sign-in',
+          type: 'radio',
+          checked: startupMode === 'manual',
+          click: () =>
+            void updateStartupMode('manual').catch(reportLifecycleError),
+        },
+      ],
+    },
+    { type: 'separator' },
+    { label: 'Quit ClipStack', click: () => app.quit() },
+  ];
+
+  tray.setToolTip(
+    status.isPaused
+      ? 'ClipStack — monitoring paused'
+      : 'ClipStack — monitoring',
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+};
+
+const broadcastMonitoringStatus = (): void => {
+  const status = getMonitoringStatus();
+  for (const window of [mainWindow, panelWindow]) {
+    if (window && !window.isDestroyed()) {
+      window.webContents.send('monitoring:status-changed', status);
+    }
+  }
+  updateTrayMenu();
+};
+
+function reportLifecycleError(error: unknown): void {
+  console.error('ClipStack lifecycle operation failed', error);
+}
+
+function startMonitoring(): void {
+  if (!clipboardMonitor) {
+    return;
+  }
+
+  void clipboardMonitor.start().catch(reportLifecycleError);
+}
+
+async function setMonitoringPaused(
+  isPaused: boolean,
+): Promise<MonitoringStatus> {
+  if (!monitoringLifecycle) {
+    throw new Error('Clipboard monitoring is not initialized');
+  }
+
+  const status = monitoringLifecycle.setPaused(isPaused);
+  broadcastMonitoringStatus();
+  return status;
+}
+
+function createWindow(options: {
+  show: boolean;
+  panel?: boolean;
+}): BrowserWindow {
+  const isPanel = options.panel === true;
+  const window = new BrowserWindow({
+    width: isPanel ? 420 : 800,
+    height: isPanel ? 620 : 600,
+    minWidth: isPanel ? 360 : 540,
+    minHeight: isPanel ? 420 : 420,
+    show: options.show,
+    frame: !isPanel,
+    resizable: !isPanel,
+    minimizable: !isPanel,
+    maximizable: !isPanel,
+    alwaysOnTop: isPanel,
+    skipTaskbar: isPanel,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    const rendererUrl = new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+    if (isPanel) {
+      rendererUrl.searchParams.set('panel', '1');
+    }
+    void window.loadURL(rendererUrl.href).catch((error: unknown) => {
+      console.error('Failed to load ClipStack renderer', error);
+    });
+  } else {
+    void window
+      .loadFile(getMainWindowHtmlPath(), {
+        query: isPanel ? { panel: '1' } : undefined,
+      })
+      .catch((error: unknown) => {
+        console.error('Failed to load ClipStack renderer', error);
+      });
+  }
+
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    window.webContents.openDevTools();
+  }
+
+  window.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      window.hide();
+    }
+  });
+
+  window.on('closed', () => {
+    if (isPanel) {
+      if (panelWindow === window) {
+        panelWindow = null;
+      }
+    } else if (mainWindow === window) {
+      mainWindow = null;
+    }
+  });
+  return window;
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createWindow({ show: true });
+  } else {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    } else {
+      mainWindow.show();
+    }
+    mainWindow.focus();
+  }
+}
+
+function showPanel(): void {
+  if (!panelWindow || panelWindow.isDestroyed()) {
+    const panel = createWindow({ show: false, panel: true });
+    panelWindow = panel;
+    panel.once('ready-to-show', () => {
+      if (panelWindow !== panel || isQuitting) {
+        return;
+      }
+      const cursor = screen.getCursorScreenPoint();
+      const workArea = screen.getDisplayNearestPoint(cursor).workArea;
+      panel.setPosition(
+        workArea.x + workArea.width - panel.getBounds().width - 16,
+        workArea.y + 32,
+      );
+      panel.show();
+      panel.focus();
+      panel.webContents.send('panel:highlight');
+    });
+    return;
+  }
+
+  if (panelWindow.webContents.isLoading()) {
+    return;
+  }
+
+  panelWindow.show();
+  panelWindow.focus();
+  panelWindow.webContents.send('panel:highlight');
+}
+
+const getTrayIconPath = (): string =>
+  app.isPackaged
+    ? path.join(process.resourcesPath, 'assets', TRAY_ICON_FILENAME)
+    : path.join(__dirname, '../../src/assets', TRAY_ICON_FILENAME);
+
+const createTray = (): void => {
+  const icon = nativeImage.createFromPath(getTrayIconPath());
+  if (icon.isEmpty()) {
+    throw new Error(`Unable to load system tray icon: ${getTrayIconPath()}`);
+  }
+
+  tray = new Tray(icon);
+  tray.on('click', showMainWindow);
+  tray.on('double-click', showPanel);
+  updateTrayMenu();
+};
+
+const updateStartupMode = async (mode: StartupMode): Promise<void> => {
+  if (!isStartupMode(mode)) {
+    throw new TypeError('Invalid Windows startup preference');
+  }
+
+  if (!appSettings) {
+    throw new Error('Application settings are not initialized');
+  }
+  const previousMode = appSettings.getStartupMode();
+  await appSettings.setStartupMode(mode);
+
+  try {
+    if (process.platform === 'win32') {
+      applyWindowsStartupRegistration(
+        mode,
+        process.execPath,
+        app.getName(),
+        app.isPackaged,
+        (settings) => app.setLoginItemSettings(settings),
+        (options) => app.getLoginItemSettings(options),
+      );
+    }
+  } catch (error) {
+    try {
+      await appSettings.setStartupMode(previousMode);
+    } catch (rollbackError) {
+      throw new AggregateError(
+        [error, rollbackError],
+        'Windows startup registration failed and settings rollback also failed',
+      );
+    }
+    throw error;
+  }
+
+  startupMode = mode;
+  broadcastMonitoringStatus();
+};
+
+registerTrustedHandler('app:get-electron-version', (_event, ...args) => {
   if (args.length !== 0) {
     throw new TypeError('This IPC handler does not accept arguments');
   }
-
   return process.versions.electron;
 });
 
-registerTrustedHandler('clipboard:get-history', (...args) => {
+registerTrustedHandler('clipboard:get-history', (_event, ...args) => {
   if (args.length !== 1) {
     throw new TypeError('History filters are required');
   }
-
   return getClipboardStore().getHistory(parseClipboardHistoryFilters(args[0]));
 });
 
-registerTrustedHandler('clipboard:set-pinned', (...args) => {
+registerTrustedHandler('clipboard:set-pinned', (_event, ...args) => {
   if (args.length !== 2 || typeof args[1] !== 'boolean') {
     throw new TypeError('A clipboard hash and pin state are required');
   }
-
   return getClipboardStore().setPinned(assertHash(args[0]), args[1]);
 });
 
-registerTrustedHandler('clipboard:delete-item', (...args) => {
+registerTrustedHandler('clipboard:delete-item', (_event, ...args) => {
   if (args.length !== 1) {
     throw new TypeError('A clipboard hash is required');
   }
-
   return getClipboardStore().deleteByHash(assertHash(args[0]));
 });
 
-registerTrustedHandler('clipboard:restore-item', async (...args) => {
+registerTrustedHandler('clipboard:restore-item', async (event, ...args) => {
   if (args.length !== 1) {
     throw new TypeError('A clipboard hash is required');
   }
-
   const item = await getClipboardStore().findByHash(assertHash(args[0]));
   if (!item) {
     throw new Error('Clipboard item not found');
@@ -128,94 +439,144 @@ registerTrustedHandler('clipboard:restore-item', async (...args) => {
     const image = new Blob([Buffer.from(item.content)], { type: 'image/png' });
     await clipboard.write([new ClipboardItem({ 'image/png': image })]);
   }
+
+  if (event.sender === panelWindow?.webContents) {
+    panelWindow.hide();
+  }
 });
 
-let clipboardStore: PersistentClipboardStore | null = null;
-let clipboardMonitor: ClipboardMonitor | null = null;
-let expirySweepTimer: ReturnType<typeof setInterval> | null = null;
-
-const createWindow = () => {
-  // Create the browser window.
-  const mainWindow = new BrowserWindow({
-    width: 800,
-    height: 600,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
-      nodeIntegration: false,
-      contextIsolation: true,
-      sandbox: true,
-    },
-  });
-
-  // and load the index.html of the app.
-  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
-  } else {
-    mainWindow.loadFile(getMainWindowHtmlPath());
+registerTrustedHandler('app:get-startup-mode', (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
   }
-
-  // Open the DevTools.
-  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
-    mainWindow.webContents.openDevTools();
+  if (!appSettings) {
+    throw new Error('Application settings are not initialized');
   }
-};
+  return appSettings.getStartupMode();
+});
 
-// This method will be called when Electron has finished
-// initialization and is ready to create browser windows.
-// Some APIs can only be used after this event occurs.
+registerTrustedHandler('app:set-startup-mode', async (_event, ...args) => {
+  if (args.length !== 1 || !isStartupMode(args[0])) {
+    throw new TypeError('A valid Windows startup preference is required');
+  }
+  await updateStartupMode(args[0]);
+  return args[0];
+});
+
+registerTrustedHandler('monitoring:get-status', (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+  return getMonitoringStatus();
+});
+
+registerTrustedHandler('monitoring:set-paused', async (_event, ...args) => {
+  if (args.length !== 1 || typeof args[0] !== 'boolean') {
+    throw new TypeError('A monitoring pause state is required');
+  }
+  return setMonitoringPaused(args[0]);
+});
+
+registerTrustedHandler('panel:close', (event, ...args) => {
+  if (args.length !== 0 || event.sender !== panelWindow?.webContents) {
+    throw new Error('Only the quick paste panel can request to close itself');
+  }
+  panelWindow.hide();
+});
+
 app
   .whenReady()
   .then(async () => {
+    if (!singleInstance) {
+      return;
+    }
+
     const store = await PersistentClipboardStore.create(
       app.getPath('userData'),
     );
     clipboardStore = store;
+    appSettings = await AppSettings.create(app.getPath('userData'), {
+      getLegacyStartupMode: () => store.getLegacyStartupMode(),
+      clearLegacyStartupMode: () => store.clearLegacyStartupMode(),
+      onError: reportLifecycleError,
+    });
+    startupMode = appSettings.getStartupMode();
+    if (process.platform === 'win32') {
+      try {
+        applyWindowsStartupRegistration(
+          startupMode,
+          process.execPath,
+          app.getName(),
+          app.isPackaged,
+          (settings) => app.setLoginItemSettings(settings),
+          (options) => app.getLoginItemSettings(options),
+        );
+      } catch (error) {
+        reportLifecycleError(error);
+      }
+    }
+
     await store.expireEntries();
     expirySweepTimer = setInterval(() => {
       void store.expireEntries().catch((error: unknown) => {
         console.error('Failed to expire clipboard history', error);
       });
     }, EXPIRY_SWEEP_INTERVAL_MS);
-    const monitor = new ClipboardMonitor({
+
+    clipboardMonitor = new ClipboardMonitor({
       reader: electronClipboardReader,
       store,
     });
-    clipboardMonitor = monitor;
-    void monitor.start();
-    createWindow();
-
-    // On OS X it's common to re-create a window in the app when the
-    // dock icon is clicked and there are no other windows open.
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow();
-      }
+    const startedAtLogin =
+      process.platform === 'win32' && process.argv.includes('--hidden');
+    monitoringLifecycle = new MonitoringLifecycle({
+      start: startMonitoring,
+      pause: () => clipboardMonitor?.pause(),
+      resume: () => clipboardMonitor?.resume(),
     });
+    monitoringLifecycle.initialize(startupMode, startedAtLogin);
+
+    createTray();
+    mainWindow = createWindow({ show: !startedAtLogin });
+    registerGlobalShortcut(
+      (accelerator, callback) => globalShortcut.register(accelerator, callback),
+      showPanel,
+      reportLifecycleError,
+    );
+    powerMonitor.on('lock-screen', () => {
+      monitoringLifecycle?.lock();
+      broadcastMonitoringStatus();
+    });
+    powerMonitor.on('unlock-screen', () => {
+      monitoringLifecycle?.unlock();
+      broadcastMonitoringStatus();
+    });
+
+    app.on('activate', () => {
+      showMainWindow();
+    });
+    broadcastMonitoringStatus();
+    singleInstance.markReady();
   })
   .catch((error: unknown) => {
-    console.error('Failed to initialize persistent clipboard storage', error);
+    console.error('Failed to initialize ClipStack', error);
     app.quit();
   });
 
 app.on('before-quit', () => {
+  isQuitting = true;
   clipboardMonitor?.stop();
+  globalShortcut.unregisterAll();
 });
 
 app.on('will-quit', () => {
   if (expirySweepTimer) {
     clearInterval(expirySweepTimer);
   }
+  tray?.destroy();
   clipboardStore?.close();
 });
 
-// Quit when all windows are closed, except on macOS. There, it's common
-// for applications and their menu bar to stay active until the user quits
-// explicitly with Cmd + Q.
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
+  // ClipStack remains available in the system tray until explicitly quit.
 });
-
-// In this file you can include the rest of your app's specific main process
-// code. You can also put them in separate files and import them here.

@@ -24,7 +24,7 @@ interface PersistentClipboardStoreOptions {
 const DATABASE_FILENAME = 'clipstack.sqlite3';
 const IMAGE_DIRECTORY_NAME = 'clipboard-images';
 const TEMPORARY_ENTRY_RETENTION_MS = 24 * 60 * 60 * 1000;
-const CURRENT_SCHEMA_VERSION = 2;
+const CURRENT_SCHEMA_VERSION = 3;
 
 const MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -69,6 +69,18 @@ const MIGRATIONS: readonly SchemaMigration[] = [
         '+24 hours'
       )
       WHERE expires_at IS NULL;
+    `,
+  },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE app_preferences (
+        setting_key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+      );
+
+      INSERT INTO app_preferences (setting_key, value)
+      VALUES ('startup_mode', 'manual');
     `,
   },
 ];
@@ -161,6 +173,8 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
     unknown
   >;
   private readonly onCleanupError: (error: Error) => void;
+  private readonly getStartupModeStatement: Database.Statement<[], unknown>;
+  private readonly clearStartupModeStatement: Database.Statement<[], unknown>;
 
   static async create(
     userDataPath: string,
@@ -269,6 +283,15 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
       FROM clipboard_items
       WHERE type = 'image' AND image_path = ?
       LIMIT 1
+    `);
+    this.getStartupModeStatement = this.database.prepare<[], unknown>(`
+      SELECT value
+      FROM app_preferences
+      WHERE setting_key = 'startup_mode'
+    `);
+    this.clearStartupModeStatement = this.database.prepare<[], unknown>(`
+      DELETE FROM app_preferences
+      WHERE setting_key = 'startup_mode'
     `);
   }
 
@@ -552,6 +575,21 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
 
     await this.removeDeletedImages(imagePaths);
     return rows.length;
+  }
+
+  getLegacyStartupMode(): string {
+    const row: unknown = this.getStartupModeStatement.get();
+    if (!isRecord(row) || typeof row.value !== 'string') {
+      throw new Error('Invalid saved Windows startup preference');
+    }
+
+    return row.value;
+  }
+
+  clearLegacyStartupMode(): void {
+    this.runTransaction(() => {
+      this.clearStartupModeStatement.run();
+    });
   }
 
   close(): void {

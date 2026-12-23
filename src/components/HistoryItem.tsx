@@ -6,6 +6,7 @@ interface HistoryItemProps {
   onTogglePinned: (item: ClipboardHistoryEntry) => void;
   onDelete: (item: ClipboardHistoryEntry) => void;
   onRestore: (item: ClipboardHistoryEntry) => void;
+  onSelect?: (item: ClipboardHistoryEntry) => void;
 }
 
 function HistoryItem({
@@ -14,12 +15,24 @@ function HistoryItem({
   onTogglePinned,
   onDelete,
   onRestore,
+  onSelect,
 }: HistoryItemProps) {
   const preview = item.type === 'text' ? item.content : 'Image clipboard item';
 
   return (
     <article className="history-item">
-      <div className="history-item-content">
+      <div
+        className="history-item-content"
+        onClick={onSelect ? () => onSelect(item) : undefined}
+        onKeyDown={(event) => {
+          if (onSelect && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault();
+            onSelect(item);
+          }
+        }}
+        role={onSelect ? 'button' : undefined}
+        tabIndex={onSelect ? 0 : undefined}
+      >
         <div className="item-meta">
           <span className={`type-badge type-${item.type}`}>
             {item.type === 'text' ? 'Text' : 'Image'}

@@ -7,6 +7,7 @@ interface HistoryListProps {
   onTogglePinned: (item: ClipboardHistoryEntry) => void;
   onDelete: (item: ClipboardHistoryEntry) => void;
   onRestore: (item: ClipboardHistoryEntry) => void;
+  onSelectItem?: (item: ClipboardHistoryEntry) => void;
 }
 
 function HistoryList({
@@ -15,6 +16,7 @@ function HistoryList({
   onTogglePinned,
   onDelete,
   onRestore,
+  onSelectItem,
 }: HistoryListProps) {
   if (items.length === 0) {
     return <p className="empty-state">No clipboard history matches.</p>;
@@ -30,6 +32,7 @@ function HistoryList({
           onTogglePinned={onTogglePinned}
           onDelete={onDelete}
           onRestore={onRestore}
+          onSelect={onSelectItem}
         />
       ))}
     </section>
