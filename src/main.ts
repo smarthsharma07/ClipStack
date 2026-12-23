@@ -3,6 +3,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import started from 'electron-squirrel-startup';
 import type { IpcMainInvokeEvent } from 'electron';
+import { ClipboardMonitor } from './main/clipboard/clipboard-monitor';
+import { electronClipboardReader } from './main/clipboard/electron-clipboard-reader';
+import { InMemoryClipboardStore } from './main/clipboard/in-memory-clipboard-store';
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
@@ -50,6 +53,11 @@ ipcMain.handle('app:get-electron-version', (event, ...args: unknown[]) => {
   return process.versions.electron;
 });
 
+const clipboardMonitor = new ClipboardMonitor({
+  reader: electronClipboardReader,
+  store: new InMemoryClipboardStore(),
+});
+
 const createWindow = () => {
   // Create the browser window.
   const mainWindow = new BrowserWindow({
@@ -78,6 +86,7 @@ const createWindow = () => {
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(() => {
+  void clipboardMonitor.start();
   createWindow();
 
   // On OS X it's common to re-create a window in the app when the
@@ -87,6 +96,10 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  clipboardMonitor.stop();
 });
 
 // Quit when all windows are closed, except on macOS. There, it's common
