@@ -6,6 +6,12 @@ import type {
   MonitoringStatus,
   StartupMode,
 } from './main/clipboard/clipboard-types';
+import type {
+  CleanupPreview,
+  CleanupResult,
+  QuotaUpdateResult,
+  StorageStatistics,
+} from './main/storage/storage-types';
 
 export {};
 
@@ -28,6 +34,15 @@ declare global {
       ) => () => void;
       onPanelHighlight: (listener: () => void) => () => void;
       closePanel: () => Promise<void>;
+      getStorageStatistics: () => Promise<StorageStatistics>;
+      setStorageQuota: (bytes: number) => Promise<QuotaUpdateResult>;
+      previewStorageCleanup: (
+        targetUsageBytes?: number,
+      ) => Promise<CleanupPreview>;
+      confirmStorageCleanup: (hashes: string[]) => Promise<CleanupResult>;
+      onStorageStatisticsChanged: (
+        listener: (statistics: StorageStatistics) => void,
+      ) => () => void;
     };
   }
 }

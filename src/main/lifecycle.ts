@@ -103,19 +103,20 @@ export interface MonitoringLifecycleActions {
 }
 
 export class MonitoringLifecycle {
+  private initialized = false;
   private started = false;
+  private monitorPaused = false;
   private startupWaiting = false;
   private userPaused = false;
   private systemLocked = false;
-  private resumeAfterUnlock = false;
+  private storagePressure = false;
 
   constructor(private readonly actions: MonitoringLifecycleActions) {}
 
   initialize(mode: StartupMode, startedAtLogin: boolean): void {
+    this.initialized = true;
     this.startupWaiting = !shouldStartMonitoringAtLaunch(mode, startedAtLogin);
-    if (!this.startupWaiting) {
-      this.startMonitoring();
-    }
+    this.syncMonitoring();
   }
 
   setPaused(isPaused: boolean): MonitoringStatus {
@@ -125,18 +126,11 @@ export class MonitoringLifecycle {
 
     if (isPaused) {
       this.userPaused = true;
-      if (this.started) {
-        this.actions.pause();
-      }
     } else {
       this.userPaused = false;
       this.startupWaiting = false;
-      if (this.started) {
-        this.actions.resume();
-      } else {
-        this.startMonitoring();
-      }
     }
+    this.syncMonitoring();
     return this.getStatus();
   }
 
@@ -146,11 +140,7 @@ export class MonitoringLifecycle {
     }
 
     this.systemLocked = true;
-    this.resumeAfterUnlock =
-      this.started && !this.userPaused && !this.startupWaiting;
-    if (this.resumeAfterUnlock) {
-      this.actions.pause();
-    }
+    this.syncMonitoring();
     return this.getStatus();
   }
 
@@ -160,10 +150,13 @@ export class MonitoringLifecycle {
     }
 
     this.systemLocked = false;
-    if (this.resumeAfterUnlock) {
-      this.actions.resume();
-    }
-    this.resumeAfterUnlock = false;
+    this.syncMonitoring();
+    return this.getStatus();
+  }
+
+  setStoragePressure(isUnderPressure: boolean): MonitoringStatus {
+    this.storagePressure = isUnderPressure;
+    this.syncMonitoring();
     return this.getStatus();
   }
 
@@ -177,15 +170,36 @@ export class MonitoringLifecycle {
     if (this.startupWaiting) {
       return { isPaused: true, reason: 'semi-auto' };
     }
+    if (this.storagePressure) {
+      return { isPaused: true, reason: 'storage-pressure' };
+    }
     return { isPaused: false, reason: null };
   }
 
-  private startMonitoring(): void {
-    if (this.started) {
+  private syncMonitoring(): void {
+    const shouldRun =
+      this.initialized &&
+      !this.userPaused &&
+      !this.systemLocked &&
+      !this.startupWaiting &&
+      !this.storagePressure;
+    if (shouldRun && !this.started) {
+      this.started = true;
+      this.monitorPaused = false;
+      this.actions.start();
       return;
     }
-    this.started = true;
-    this.actions.start();
+
+    if (!this.started || shouldRun === !this.monitorPaused) {
+      return;
+    }
+
+    this.monitorPaused = !shouldRun;
+    if (this.monitorPaused) {
+      this.actions.pause();
+    } else {
+      this.actions.resume();
+    }
   }
 }
 

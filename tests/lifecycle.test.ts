@@ -246,3 +246,40 @@ test('monitoring start is idempotent and lock events do not duplicate services',
 
   assert.deepEqual(actions, ['start', 'pause', 'resume']);
 });
+
+test('storage pressure pauses monitoring without overriding user or lock pauses', () => {
+  const actions: string[] = [];
+  const lifecycle = new MonitoringLifecycle({
+    start: () => actions.push('start'),
+    pause: () => actions.push('pause'),
+    resume: () => actions.push('resume'),
+  });
+  lifecycle.initialize('automatic', false);
+  lifecycle.setStoragePressure(true);
+  assert.deepEqual(lifecycle.getStatus(), {
+    isPaused: true,
+    reason: 'storage-pressure',
+  });
+  lifecycle.setPaused(true);
+  lifecycle.setStoragePressure(false);
+  assert.deepEqual(lifecycle.getStatus(), { isPaused: true, reason: 'user' });
+  lifecycle.lock();
+  lifecycle.setStoragePressure(true);
+  assert.throws(() => lifecycle.setPaused(false), /while Windows is locked/);
+  assert.deepEqual(lifecycle.getStatus(), {
+    isPaused: true,
+    reason: 'system-locked',
+  });
+  lifecycle.unlock();
+  assert.deepEqual(lifecycle.getStatus(), {
+    isPaused: true,
+    reason: 'user',
+  });
+  lifecycle.setPaused(false);
+  assert.deepEqual(lifecycle.getStatus(), {
+    isPaused: true,
+    reason: 'storage-pressure',
+  });
+  lifecycle.setStoragePressure(false);
+  assert.deepEqual(actions, ['start', 'pause', 'resume']);
+});

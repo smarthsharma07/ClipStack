@@ -1,9 +1,10 @@
 import Database from 'better-sqlite3';
-import { mkdir } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { hashClipboardContent } from './content-processor';
 import { ImageFileStore } from './image-file-store';
 import type { ClipboardHistoryStore } from './clipboard-store';
+import type { CleanupPreviewEntry } from '../storage/storage-types';
 import {
   type ClipboardHistoryEntry,
   parseClipboardHistoryFilters,
@@ -121,6 +122,9 @@ const readBoolean = (record: Record<string, unknown>, key: string): boolean => {
   return value === 1;
 };
 
+const isMissingFileError = (error: unknown): error is NodeJS.ErrnoException =>
+  error instanceof Error && 'code' in error && error.code === 'ENOENT';
+
 const expiresAfterRetention = (timestamp: string): string => {
   const time = Date.parse(timestamp);
 
@@ -169,6 +173,15 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
   >;
   private readonly pinnedStateStatement: Database.Statement<[string], unknown>;
   private readonly imageReferenceStatement: Database.Statement<
+    [string],
+    unknown
+  >;
+  private readonly imageReferenceCountStatement: Database.Statement<
+    [string],
+    unknown
+  >;
+  private readonly cleanupCandidatesStatement: Database.Statement<[], unknown>;
+  private readonly cleanupCandidateByHashStatement: Database.Statement<
     [string],
     unknown
   >;
@@ -283,6 +296,28 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
       FROM clipboard_items
       WHERE type = 'image' AND image_path = ?
       LIMIT 1
+    `);
+    this.imageReferenceCountStatement = this.database.prepare<
+      [string],
+      unknown
+    >(`
+      SELECT COUNT(*) AS reference_count
+      FROM clipboard_items
+      WHERE type = 'image' AND image_path = ?
+    `);
+    this.cleanupCandidatesStatement = this.database.prepare<[], unknown>(`
+      SELECT hash, type, image_path, last_copied_at
+      FROM clipboard_items
+      WHERE is_pinned = 0
+      ORDER BY last_copied_at ASC, hash ASC
+    `);
+    this.cleanupCandidateByHashStatement = this.database.prepare<
+      [string],
+      unknown
+    >(`
+      SELECT image_path, is_pinned, last_copied_at
+      FROM clipboard_items
+      WHERE hash = ?
     `);
     this.getStartupModeStatement = this.database.prepare<[], unknown>(`
       SELECT value
@@ -577,6 +612,128 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
     return rows.length;
   }
 
+  async getManagedStorageUsage(): Promise<{
+    databaseBytes: number;
+    imageBytes: number;
+  }> {
+    const databaseFiles = [
+      this.databasePath,
+      `${this.databasePath}-wal`,
+      `${this.databasePath}-shm`,
+      `${this.databasePath}-journal`,
+    ];
+    let databaseBytes = 0;
+    for (const filePath of databaseFiles) {
+      databaseBytes += await this.getFileSize(filePath);
+    }
+
+    const imageSizes = await this.getStoredImageSizes();
+    let imageBytes = 0;
+    for (const bytes of imageSizes.values()) {
+      imageBytes += bytes;
+    }
+
+    return { databaseBytes, imageBytes };
+  }
+
+  async previewTemporaryCleanup(): Promise<CleanupPreviewEntry[]> {
+    const rows: unknown[] = this.cleanupCandidatesStatement.all();
+    const candidates: CleanupPreviewEntry[] = [];
+    const imageSizes = await this.getStoredImageSizes();
+    for (const row of rows) {
+      if (!isRecord(row)) {
+        throw new Error('Invalid clipboard cleanup candidate');
+      }
+
+      const type = readString(row, 'type');
+      if (type !== 'text' && type !== 'image') {
+        throw new Error('Invalid clipboard cleanup candidate type');
+      }
+      const hash = readString(row, 'hash');
+      const imagePath = readNullableString(row, 'image_path');
+      let referenceCount = 0;
+      if (imagePath !== null) {
+        const referenceRow: unknown =
+          this.imageReferenceCountStatement.get(imagePath);
+        if (
+          !isRecord(referenceRow) ||
+          typeof referenceRow.reference_count !== 'number'
+        ) {
+          throw new Error('Invalid clipboard image reference count');
+        }
+        referenceCount = referenceRow.reference_count;
+      }
+      const imageBytes =
+        imagePath === null ||
+        !imagePath.startsWith(`${hash}.`) ||
+        referenceCount !== 1
+          ? 0
+          : (imageSizes.get(imagePath) ?? 0);
+      candidates.push({
+        hash,
+        type,
+        lastCopiedAt: readString(row, 'last_copied_at'),
+        imageBytes,
+      });
+    }
+    return candidates;
+  }
+
+  async deleteTemporaryEntries(hashes: readonly string[]): Promise<number> {
+    if (hashes.length === 0) {
+      return 0;
+    }
+    if (
+      hashes.some((hash) => !/^[a-f0-9]{64}$/.test(hash)) ||
+      new Set(hashes).size !== hashes.length
+    ) {
+      throw new TypeError('Invalid clipboard cleanup selection');
+    }
+
+    const imagePaths = this.database
+      .transaction(() => {
+        const selected: Array<{
+          hash: string;
+          imagePath: string | null;
+          lastCopiedAt: string;
+        }> = [];
+        for (const hash of hashes) {
+          const row: unknown = this.cleanupCandidateByHashStatement.get(hash);
+          if (!isRecord(row) || readBoolean(row, 'is_pinned')) {
+            throw new Error(
+              `Clipboard item is not eligible for cleanup: ${hash}`,
+            );
+          }
+          selected.push({
+            hash,
+            imagePath: readNullableString(row, 'image_path'),
+            lastCopiedAt: readString(row, 'last_copied_at'),
+          });
+        }
+        selected.sort(
+          (left, right) =>
+            left.lastCopiedAt.localeCompare(right.lastCopiedAt) ||
+            left.hash.localeCompare(right.hash),
+        );
+
+        const paths: string[] = [];
+        for (const { hash, imagePath } of selected) {
+          if (imagePath !== null) {
+            paths.push(imagePath);
+          }
+          const result = this.deleteByHashStatement.run(hash);
+          if (result.changes !== 1) {
+            throw new Error(`Clipboard item was not deleted: ${hash}`);
+          }
+        }
+        return paths;
+      })
+      .immediate();
+
+    await this.removeDeletedImages(imagePaths);
+    return hashes.length;
+  }
+
   getLegacyStartupMode(): string {
     const row: unknown = this.getStartupModeStatement.get();
     if (!isRecord(row) || typeof row.value !== 'string') {
@@ -634,6 +791,30 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
     } catch (error) {
       this.reportCleanupFailure(imagePath, error);
     }
+  }
+
+  private async getFileSize(filePath: string): Promise<number> {
+    try {
+      const file = await lstat(filePath);
+      return file.isFile() ? file.size : 0;
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        return 0;
+      }
+      throw error;
+    }
+  }
+
+  private async getStoredImageSizes(): Promise<Map<string, number>> {
+    const filenames = await this.imageFiles.listStoredImages();
+    const sizes = new Map<string, number>();
+    for (const filename of filenames) {
+      sizes.set(
+        filename,
+        await this.getFileSize(path.join(this.imageDirectory, filename)),
+      );
+    }
+    return sizes;
   }
 
   private reportCleanupFailure(imagePath: string, error: unknown): void {

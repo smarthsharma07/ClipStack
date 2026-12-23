@@ -3,11 +3,19 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isStartupMode } from './clipboard/clipboard-types';
 import type { StartupMode } from './clipboard/clipboard-types';
+import {
+  DEFAULT_NORMAL_QUOTA_BYTES,
+  DEFAULT_RECOVERY_THRESHOLD_BYTES,
+  MAX_NORMAL_QUOTA_BYTES,
+  MIN_NORMAL_QUOTA_BYTES,
+} from './storage/storage-types';
 
 const SETTINGS_FILENAME = 'settings.json';
 
 interface AppSettingsData {
   startupMode: StartupMode;
+  normalQuotaBytes: number;
+  recoveryThresholdBytes: number;
 }
 
 interface AppSettingsOptions {
@@ -16,18 +24,51 @@ interface AppSettingsOptions {
   onError: (error: Error) => void;
 }
 
-const parseSettings = (value: unknown): AppSettingsData => {
+const isPositiveSafeInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const parseSettings = (
+  value: unknown,
+): { settings: AppSettingsData; needsRewrite: boolean } => {
   if (
-    typeof value !== 'object' ||
-    value === null ||
-    Array.isArray(value) ||
+    !isRecord(value) ||
     !('startupMode' in value) ||
     !isStartupMode(value.startupMode)
   ) {
     throw new TypeError('Invalid ClipStack settings file');
   }
 
-  return { startupMode: value.startupMode };
+  const normalQuotaBytes =
+    value.normalQuotaBytes === undefined
+      ? DEFAULT_NORMAL_QUOTA_BYTES
+      : value.normalQuotaBytes;
+  const recoveryThresholdBytes =
+    value.recoveryThresholdBytes === undefined
+      ? DEFAULT_RECOVERY_THRESHOLD_BYTES
+      : value.recoveryThresholdBytes;
+  if (
+    !isPositiveSafeInteger(normalQuotaBytes) ||
+    normalQuotaBytes < MIN_NORMAL_QUOTA_BYTES ||
+    normalQuotaBytes > MAX_NORMAL_QUOTA_BYTES ||
+    !isPositiveSafeInteger(recoveryThresholdBytes) ||
+    recoveryThresholdBytes > MAX_NORMAL_QUOTA_BYTES
+  ) {
+    throw new TypeError('Invalid ClipStack storage settings');
+  }
+
+  return {
+    settings: {
+      startupMode: value.startupMode,
+      normalQuotaBytes,
+      recoveryThresholdBytes,
+    },
+    needsRewrite:
+      value.normalQuotaBytes === undefined ||
+      value.recoveryThresholdBytes === undefined,
+  };
 };
 
 export class AppSettings {
@@ -35,6 +76,7 @@ export class AppSettings {
   private readonly getLegacyStartupMode: () => unknown;
   private readonly clearLegacyStartupMode: () => void;
   private readonly onError: (error: Error) => void;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   private constructor(userDataPath: string, options: AppSettingsOptions) {
     this.filePath = path.join(userDataPath, SETTINGS_FILENAME);
@@ -53,10 +95,14 @@ export class AppSettings {
     return settings;
   }
 
-  private currentStartupMode: StartupMode = 'manual';
+  private currentSettings: AppSettingsData = {
+    startupMode: 'manual',
+    normalQuotaBytes: DEFAULT_NORMAL_QUOTA_BYTES,
+    recoveryThresholdBytes: DEFAULT_RECOVERY_THRESHOLD_BYTES,
+  };
 
   getStartupMode(): StartupMode {
-    return this.currentStartupMode;
+    return this.currentSettings.startupMode;
   }
 
   async setStartupMode(mode: StartupMode): Promise<void> {
@@ -64,8 +110,44 @@ export class AppSettings {
       throw new TypeError('Invalid Windows startup preference');
     }
 
-    await this.write({ startupMode: mode });
-    this.currentStartupMode = mode;
+    await this.updateSettings((settings) => ({
+      ...settings,
+      startupMode: mode,
+    }));
+  }
+
+  getNormalQuotaBytes(): number {
+    return this.currentSettings.normalQuotaBytes;
+  }
+
+  async setNormalQuotaBytes(bytes: number): Promise<void> {
+    if (
+      !isPositiveSafeInteger(bytes) ||
+      bytes < MIN_NORMAL_QUOTA_BYTES ||
+      bytes > MAX_NORMAL_QUOTA_BYTES
+    ) {
+      throw new TypeError('Storage quota is outside the supported range');
+    }
+
+    await this.updateSettings((settings) => ({
+      ...settings,
+      normalQuotaBytes: bytes,
+    }));
+  }
+
+  getRecoveryThresholdBytes(): number {
+    return this.currentSettings.recoveryThresholdBytes;
+  }
+
+  async setRecoveryThresholdBytes(bytes: number): Promise<void> {
+    if (!isPositiveSafeInteger(bytes) || bytes > MAX_NORMAL_QUOTA_BYTES) {
+      throw new TypeError('Storage recovery threshold is invalid');
+    }
+
+    await this.updateSettings((settings) => ({
+      ...settings,
+      recoveryThresholdBytes: bytes,
+    }));
   }
 
   private async initialize(): Promise<void> {
@@ -84,7 +166,16 @@ export class AppSettings {
     }
 
     try {
-      this.currentStartupMode = parseSettings(JSON.parse(contents)).startupMode;
+      const parsed = parseSettings(JSON.parse(contents));
+      this.currentSettings = parsed.settings;
+      if (parsed.needsRewrite) {
+        try {
+          await this.write(this.currentSettings);
+          this.clearLegacyPreference();
+        } catch (error) {
+          this.report(error, 'Unable to upgrade ClipStack settings');
+        }
+      }
     } catch (error) {
       this.report(error, 'ClipStack settings are corrupt; using safe defaults');
       await this.recoverWithDefaults();
@@ -97,14 +188,17 @@ export class AppSettings {
       if (!isStartupMode(legacyMode)) {
         throw new TypeError('Invalid legacy Windows startup preference');
       }
-      this.currentStartupMode = legacyMode;
+      this.currentSettings = {
+        ...this.currentSettings,
+        startupMode: legacyMode,
+      };
     } catch (error) {
       this.report(error, 'Unable to migrate the saved startup preference');
-      this.currentStartupMode = 'manual';
+      this.currentSettings = { ...this.currentSettings, startupMode: 'manual' };
     }
 
     try {
-      await this.write({ startupMode: this.currentStartupMode });
+      await this.write(this.currentSettings);
       this.clearLegacyPreference();
     } catch (error) {
       this.report(error, 'Unable to persist migrated ClipStack settings');
@@ -112,13 +206,32 @@ export class AppSettings {
   }
 
   private async recoverWithDefaults(): Promise<void> {
-    this.currentStartupMode = 'manual';
+    this.currentSettings = {
+      startupMode: 'manual',
+      normalQuotaBytes: DEFAULT_NORMAL_QUOTA_BYTES,
+      recoveryThresholdBytes: DEFAULT_RECOVERY_THRESHOLD_BYTES,
+    };
     try {
-      await this.write({ startupMode: 'manual' });
+      await this.write(this.currentSettings);
       this.clearLegacyPreference();
     } catch (error) {
       this.report(error, 'Unable to persist default ClipStack settings');
     }
+  }
+
+  private updateSettings(
+    update: (settings: AppSettingsData) => AppSettingsData,
+  ): Promise<void> {
+    const operation = this.writeQueue.then(async () => {
+      const settings = update(this.currentSettings);
+      await this.write(settings);
+      this.currentSettings = settings;
+    });
+    this.writeQueue = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
   }
 
   private clearLegacyPreference(): void {

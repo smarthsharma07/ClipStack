@@ -33,7 +33,7 @@ export type MonitoringStatus =
   | { isPaused: false; reason: null }
   | {
       isPaused: true;
-      reason: 'user' | 'system-locked' | 'semi-auto';
+      reason: 'user' | 'system-locked' | 'semi-auto' | 'storage-pressure';
     };
 
 export const isStartupMode = (value: unknown): value is StartupMode =>

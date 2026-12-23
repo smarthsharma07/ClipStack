@@ -7,6 +7,13 @@ import type {
   StartupMode,
 } from './main/clipboard/clipboard-types';
 import { isStartupMode } from './main/clipboard/clipboard-types';
+import type {
+  CleanupPreview,
+  CleanupPreviewEntry,
+  CleanupResult,
+  QuotaUpdateResult,
+  StorageStatistics,
+} from './main/storage/storage-types';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -65,12 +72,144 @@ const parseMonitoringStatus = (value: unknown): MonitoringStatus => {
     value.isPaused &&
     (value.reason === 'user' ||
       value.reason === 'system-locked' ||
-      value.reason === 'semi-auto')
+      value.reason === 'semi-auto' ||
+      value.reason === 'storage-pressure')
   ) {
     return { isPaused: true, reason: value.reason };
   }
 
   throw new TypeError('Invalid monitoring status response');
+};
+
+const readNonNegativeInteger = (value: unknown, label: string): number => {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`Invalid ${label} response`);
+  }
+  return value;
+};
+
+const parseStorageStatistics = (value: unknown): StorageStatistics => {
+  if (!isRecord(value)) {
+    throw new TypeError('Invalid storage statistics response');
+  }
+  const state = value.state;
+  if (state !== 'normal' && state !== 'emergency' && state !== 'critical') {
+    throw new TypeError('Invalid storage statistics response');
+  }
+  return {
+    totalBytes: readNonNegativeInteger(value.totalBytes, 'storage usage'),
+    databaseBytes: readNonNegativeInteger(
+      value.databaseBytes,
+      'database usage',
+    ),
+    imageBytes: readNonNegativeInteger(value.imageBytes, 'image usage'),
+    normalQuotaBytes: readNonNegativeInteger(
+      value.normalQuotaBytes,
+      'storage quota',
+    ),
+    emergencyBufferBytes: readNonNegativeInteger(
+      value.emergencyBufferBytes,
+      'emergency buffer usage',
+    ),
+    emergencyBufferCapacityBytes: readNonNegativeInteger(
+      value.emergencyBufferCapacityBytes,
+      'emergency buffer capacity',
+    ),
+    recoveryThresholdBytes: readNonNegativeInteger(
+      value.recoveryThresholdBytes,
+      'storage recovery threshold',
+    ),
+    criticalThresholdBytes: readNonNegativeInteger(
+      value.criticalThresholdBytes,
+      'storage critical threshold',
+    ),
+    state,
+  };
+};
+
+const parseCleanupPreviewEntry = (value: unknown): CleanupPreviewEntry => {
+  if (!isRecord(value) || (value.type !== 'text' && value.type !== 'image')) {
+    throw new TypeError('Invalid storage cleanup preview response');
+  }
+  const { hash, lastCopiedAt } = value;
+  if (
+    typeof hash !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(hash) ||
+    typeof lastCopiedAt !== 'string'
+  ) {
+    throw new TypeError('Invalid storage cleanup preview response');
+  }
+  return {
+    hash,
+    type: value.type,
+    lastCopiedAt,
+    imageBytes: readNonNegativeInteger(value.imageBytes, 'cleanup image size'),
+  };
+};
+
+const parseCleanupPreview = (value: unknown): CleanupPreview => {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.eligibleEntries) ||
+    !Array.isArray(value.selectedEntries)
+  ) {
+    throw new TypeError('Invalid storage cleanup preview response');
+  }
+  return {
+    currentUsageBytes: readNonNegativeInteger(
+      value.currentUsageBytes,
+      'storage usage',
+    ),
+    targetUsageBytes: readNonNegativeInteger(
+      value.targetUsageBytes,
+      'storage cleanup target',
+    ),
+    eligibleEntries: value.eligibleEntries.map(parseCleanupPreviewEntry),
+    selectedEntries: value.selectedEntries.map(parseCleanupPreviewEntry),
+    estimatedImageBytesFreed: readNonNegativeInteger(
+      value.estimatedImageBytesFreed,
+      'estimated cleanup size',
+    ),
+    projectedUsageBytes: readNonNegativeInteger(
+      value.projectedUsageBytes,
+      'projected storage usage',
+    ),
+  };
+};
+
+const parseQuotaUpdateResult = (value: unknown): QuotaUpdateResult => {
+  if (!isRecord(value) || typeof value.requiresCleanup !== 'boolean') {
+    throw new TypeError('Invalid storage quota update response');
+  }
+  const result: QuotaUpdateResult = {
+    previousQuotaBytes: readNonNegativeInteger(
+      value.previousQuotaBytes,
+      'previous storage quota',
+    ),
+    proposedQuotaBytes: readNonNegativeInteger(
+      value.proposedQuotaBytes,
+      'proposed storage quota',
+    ),
+    currentUsageBytes: readNonNegativeInteger(
+      value.currentUsageBytes,
+      'storage usage',
+    ),
+    requiresCleanup: value.requiresCleanup,
+  };
+  if (value.cleanupPreview !== undefined) {
+    result.cleanupPreview = parseCleanupPreview(value.cleanupPreview);
+  }
+  return result;
+};
+
+const parseCleanupResult = (value: unknown): CleanupResult => {
+  if (!isRecord(value)) {
+    throw new TypeError('Invalid storage cleanup response');
+  }
+  return {
+    deletedCount: readNonNegativeInteger(value.deletedCount, 'deleted count'),
+    statistics: parseStorageStatistics(value.statistics),
+  };
 };
 
 const clipStackApi: Window['clipStack'] = {
@@ -154,6 +293,55 @@ const clipStackApi: Window['clipStack'] = {
   },
   async closePanel(): Promise<void> {
     await ipcRenderer.invoke('panel:close');
+  },
+  async getStorageStatistics(): Promise<StorageStatistics> {
+    return parseStorageStatistics(
+      await ipcRenderer.invoke('storage:get-statistics'),
+    );
+  },
+  async setStorageQuota(bytes: number): Promise<QuotaUpdateResult> {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new TypeError('Invalid storage quota');
+    }
+    return parseQuotaUpdateResult(
+      await ipcRenderer.invoke('storage:set-quota', bytes),
+    );
+  },
+  async previewStorageCleanup(
+    targetUsageBytes?: number,
+  ): Promise<CleanupPreview> {
+    if (
+      targetUsageBytes !== undefined &&
+      (!Number.isSafeInteger(targetUsageBytes) || targetUsageBytes < 0)
+    ) {
+      throw new TypeError('Invalid storage cleanup target');
+    }
+    return parseCleanupPreview(
+      targetUsageBytes === undefined
+        ? await ipcRenderer.invoke('storage:preview-cleanup')
+        : await ipcRenderer.invoke('storage:preview-cleanup', targetUsageBytes),
+    );
+  },
+  async confirmStorageCleanup(hashes: string[]): Promise<CleanupResult> {
+    if (
+      !Array.isArray(hashes) ||
+      hashes.some((hash) => !/^[a-f0-9]{64}$/.test(hash))
+    ) {
+      throw new TypeError('Invalid storage cleanup selection');
+    }
+    return parseCleanupResult(
+      await ipcRenderer.invoke('storage:confirm-cleanup', hashes),
+    );
+  },
+  onStorageStatisticsChanged(
+    listener: (statistics: StorageStatistics) => void,
+  ): () => void {
+    const handler = (_event: IpcRendererEvent, value: unknown) => {
+      listener(parseStorageStatistics(value));
+    };
+    ipcRenderer.on('storage:statistics-changed', handler);
+    return () =>
+      ipcRenderer.removeListener('storage:statistics-changed', handler);
   },
 };
 

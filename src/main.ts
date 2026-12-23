@@ -7,6 +7,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  Notification,
   powerMonitor,
   screen,
   Tray,
@@ -27,6 +28,15 @@ import type {
   StartupMode,
 } from './main/clipboard/clipboard-types';
 import { PersistentClipboardStore } from './main/clipboard/persistent-clipboard-store';
+import { StorageQuotaManager } from './main/storage/storage-quota-manager';
+import {
+  MAX_NORMAL_QUOTA_BYTES,
+  MIN_NORMAL_QUOTA_BYTES,
+} from './main/storage/storage-types';
+import type {
+  StorageState,
+  StorageStatistics,
+} from './main/storage/storage-types';
 import {
   applyWindowsStartupRegistration,
   MonitoringLifecycle,
@@ -54,6 +64,43 @@ const isAllowedPanelQuery = (searchParams: URLSearchParams): boolean => {
     entries.length === 0 ||
     (entries.length === 1 && entries[0][0] === 'panel' && entries[0][1] === '1')
   );
+};
+
+const assertStorageQuota = (value: unknown): number => {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_NORMAL_QUOTA_BYTES ||
+    value > MAX_NORMAL_QUOTA_BYTES
+  ) {
+    throw new TypeError('Invalid storage quota');
+  }
+  return value;
+};
+
+const assertCleanupTarget = (value: unknown): number => {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError('Invalid storage cleanup target');
+  }
+  return value;
+};
+
+const assertCleanupHashes = (value: unknown): string[] => {
+  if (!Array.isArray(value) || value.length > 100_000) {
+    throw new TypeError('Invalid storage cleanup selection');
+  }
+
+  const hashes: string[] = [];
+  for (const hash of value as unknown[]) {
+    if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
+      throw new TypeError('Invalid storage cleanup selection');
+    }
+    hashes.push(hash);
+  }
+  if (new Set(hashes).size !== hashes.length) {
+    throw new TypeError('Invalid storage cleanup selection');
+  }
+  return hashes;
 };
 
 const isTrustedRenderer = (event: IpcMainInvokeEvent): boolean => {
@@ -118,6 +165,8 @@ let panelWindow: BrowserWindow | null = null;
 let startupMode: StartupMode = 'manual';
 let appSettings: AppSettings | null = null;
 let monitoringLifecycle: MonitoringLifecycle | null = null;
+let storageQuotaManager: StorageQuotaManager | null = null;
+let storageState: StorageState = 'normal';
 let isQuitting = false;
 
 const getClipboardStore = (): PersistentClipboardStore => {
@@ -143,15 +192,29 @@ const getMonitoringStatus = (): MonitoringStatus => {
   return monitoringLifecycle.getStatus();
 };
 
+const getStorageQuotaManager = (): StorageQuotaManager => {
+  if (!storageQuotaManager) {
+    throw new Error('Storage management is not initialized');
+  }
+  return storageQuotaManager;
+};
+
 const updateTrayMenu = (): void => {
   if (!tray) {
     return;
   }
 
   const status = getMonitoringStatus();
+  const storageLabel =
+    storageState === 'critical'
+      ? 'Storage: Critical — captures paused'
+      : storageState === 'emergency'
+        ? 'Storage: Emergency buffer in use'
+        : 'Storage: Normal';
   const template: MenuItemConstructorOptions[] = [
     { label: 'Open ClipStack', click: showMainWindow },
     { label: 'Open quick paste', click: showPanel },
+    { label: storageLabel, enabled: false },
     { type: 'separator' },
     {
       label: status.isPaused ? 'Resume monitoring' : 'Pause monitoring',
@@ -206,6 +269,39 @@ const broadcastMonitoringStatus = (): void => {
     }
   }
   updateTrayMenu();
+};
+
+const broadcastStorageStatistics = (statistics: StorageStatistics): void => {
+  storageState = statistics.state;
+  for (const window of [mainWindow, panelWindow]) {
+    if (window && !window.isDestroyed()) {
+      window.webContents.send('storage:statistics-changed', statistics);
+    }
+  }
+  updateTrayMenu();
+};
+
+const notifyStorageState = (state: Exclude<StorageState, 'normal'>): void => {
+  try {
+    if (!Notification.isSupported()) {
+      console.error(
+        'System notifications are unavailable for storage warnings',
+      );
+      return;
+    }
+
+    const isCritical = state === 'critical';
+    new Notification({
+      title: isCritical
+        ? 'ClipStack storage is full'
+        : 'ClipStack storage warning',
+      body: isCritical
+        ? 'Clipboard monitoring is paused until storage is below its recovery threshold.'
+        : 'The normal storage quota is reached; ClipStack is using its emergency buffer.',
+    }).show();
+  } catch (error) {
+    reportLifecycleError(error);
+  }
 };
 
 function reportLifecycleError(error: unknown): void {
@@ -484,6 +580,42 @@ registerTrustedHandler('panel:close', (event, ...args) => {
   panelWindow.hide();
 });
 
+registerTrustedHandler('storage:get-statistics', (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+  return getStorageQuotaManager().getStatistics();
+});
+
+registerTrustedHandler('storage:set-quota', async (_event, ...args) => {
+  if (args.length !== 1) {
+    throw new TypeError('A storage quota is required');
+  }
+  return getStorageQuotaManager().setNormalQuota(assertStorageQuota(args[0]));
+});
+
+registerTrustedHandler('storage:preview-cleanup', async (_event, ...args) => {
+  if (
+    args.length > 1 ||
+    (args.length === 1 &&
+      (typeof args[0] !== 'number' ||
+        !Number.isSafeInteger(args[0]) ||
+        args[0] < 0))
+  ) {
+    throw new TypeError('Invalid storage cleanup target');
+  }
+  return getStorageQuotaManager().previewCleanup(
+    args.length === 0 ? undefined : assertCleanupTarget(args[0]),
+  );
+});
+
+registerTrustedHandler('storage:confirm-cleanup', async (_event, ...args) => {
+  if (args.length !== 1) {
+    throw new TypeError('A storage cleanup selection is required');
+  }
+  return getStorageQuotaManager().confirmCleanup(assertCleanupHashes(args[0]));
+});
+
 app
   .whenReady()
   .then(async () => {
@@ -523,17 +655,27 @@ app
       });
     }, EXPIRY_SWEEP_INTERVAL_MS);
 
-    clipboardMonitor = new ClipboardMonitor({
-      reader: electronClipboardReader,
-      store,
-    });
-    const startedAtLogin =
-      process.platform === 'win32' && process.argv.includes('--hidden');
     monitoringLifecycle = new MonitoringLifecycle({
       start: startMonitoring,
       pause: () => clipboardMonitor?.pause(),
       resume: () => clipboardMonitor?.resume(),
     });
+    storageQuotaManager = new StorageQuotaManager({
+      store,
+      settings: appSettings,
+      monitoring: monitoringLifecycle,
+      notify: notifyStorageState,
+      onStatistics: broadcastStorageStatistics,
+      onError: reportLifecycleError,
+    });
+    clipboardMonitor = new ClipboardMonitor({
+      reader: electronClipboardReader,
+      store: storageQuotaManager.createMonitorStore(),
+    });
+    await storageQuotaManager.start();
+
+    const startedAtLogin =
+      process.platform === 'win32' && process.argv.includes('--hidden');
     monitoringLifecycle.initialize(startupMode, startedAtLogin);
 
     createTray();
@@ -573,6 +715,7 @@ app.on('will-quit', () => {
   if (expirySweepTimer) {
     clearInterval(expirySweepTimer);
   }
+  storageQuotaManager?.stop();
   tray?.destroy();
   clipboardStore?.close();
 });

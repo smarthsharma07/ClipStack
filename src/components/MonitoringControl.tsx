@@ -12,9 +12,11 @@ function MonitoringControl({ status, onToggle }: MonitoringControlProps) {
       ? 'Windows is locked'
       : status?.reason === 'semi-auto'
         ? 'Waiting for you to resume'
-        : status?.reason === 'user'
-          ? 'Paused by you'
-          : null;
+        : status?.reason === 'storage-pressure'
+          ? 'Storage is full'
+          : status?.reason === 'user'
+            ? 'Paused by you'
+            : null;
 
   return (
     <div className="monitoring-control">
@@ -28,14 +30,20 @@ function MonitoringControl({ status, onToggle }: MonitoringControlProps) {
       </div>
       <button
         type="button"
-        disabled={!status || status.reason === 'system-locked'}
+        disabled={
+          !status ||
+          status.reason === 'system-locked' ||
+          status.reason === 'storage-pressure'
+        }
         onClick={onToggle}
       >
         {status?.reason === 'system-locked'
           ? 'Locked'
-          : status?.isPaused
-            ? 'Resume'
-            : 'Pause'}
+          : status?.reason === 'storage-pressure'
+            ? 'Storage full'
+            : status?.isPaused
+              ? 'Resume'
+              : 'Pause'}
       </button>
     </div>
   );
