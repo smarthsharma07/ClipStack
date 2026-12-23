@@ -5,7 +5,7 @@ import started from 'electron-squirrel-startup';
 import type { IpcMainInvokeEvent } from 'electron';
 import { ClipboardMonitor } from './main/clipboard/clipboard-monitor';
 import { electronClipboardReader } from './main/clipboard/electron-clipboard-reader';
-import { InMemoryClipboardStore } from './main/clipboard/in-memory-clipboard-store';
+import { PersistentClipboardStore } from './main/clipboard/persistent-clipboard-store';
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
@@ -53,10 +53,8 @@ ipcMain.handle('app:get-electron-version', (event, ...args: unknown[]) => {
   return process.versions.electron;
 });
 
-const clipboardMonitor = new ClipboardMonitor({
-  reader: electronClipboardReader,
-  store: new InMemoryClipboardStore(),
-});
+let clipboardStore: PersistentClipboardStore | null = null;
+let clipboardMonitor: ClipboardMonitor | null = null;
 
 const createWindow = () => {
   // Create the browser window.
@@ -85,21 +83,40 @@ const createWindow = () => {
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-app.whenReady().then(() => {
-  void clipboardMonitor.start();
-  createWindow();
+app
+  .whenReady()
+  .then(async () => {
+    const store = await PersistentClipboardStore.create(
+      app.getPath('userData'),
+    );
+    clipboardStore = store;
+    const monitor = new ClipboardMonitor({
+      reader: electronClipboardReader,
+      store,
+    });
+    clipboardMonitor = monitor;
+    void monitor.start();
+    createWindow();
 
-  // On OS X it's common to re-create a window in the app when the
-  // dock icon is clicked and there are no other windows open.
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    // On OS X it's common to re-create a window in the app when the
+    // dock icon is clicked and there are no other windows open.
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  })
+  .catch((error: unknown) => {
+    console.error('Failed to initialize persistent clipboard storage', error);
+    app.quit();
   });
-});
 
 app.on('before-quit', () => {
-  clipboardMonitor.stop();
+  clipboardMonitor?.stop();
+});
+
+app.on('will-quit', () => {
+  clipboardStore?.close();
 });
 
 // Quit when all windows are closed, except on macOS. There, it's common
