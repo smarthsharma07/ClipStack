@@ -205,6 +205,7 @@ test('does not update an existing startup item or its expiry', async (t) => {
     hash,
     lastCopiedAt: '2026-12-20T10:00:00.000Z',
     expiresAt: '2027-01-20T10:00:00.000Z',
+    isPinned: false,
   };
   store.seed(existing);
   const monitor = createMonitor(
@@ -230,6 +231,7 @@ test('failed startup lookup does not cause a recency update on the next poll', a
     hash,
     lastCopiedAt: '2026-12-20T10:00:00.000Z',
     expiresAt: '2027-01-20T10:00:00.000Z',
+    isPinned: false,
   });
   const errors: unknown[] = [];
   const interval = new ManualInterval();
@@ -262,6 +264,7 @@ test('counts an empty initial clipboard as the completed startup snapshot', asyn
     hash,
     lastCopiedAt: '2026-12-20T10:00:00.000Z',
     expiresAt: '2027-01-20T10:00:00.000Z',
+    isPinned: false,
   });
 
   let now = new Date('2026-12-23T10:00:00.000Z');
@@ -308,6 +311,7 @@ test('updates an existing item after startup without changing its expiry', async
     hash: observedHash,
     lastCopiedAt: '2026-12-20T10:00:00.000Z',
     expiresAt: '2027-01-20T10:00:00.000Z',
+    isPinned: false,
   });
 
   let now = new Date('2026-12-23T10:00:00.000Z');
@@ -349,6 +353,7 @@ test('clears the previous hash after a successful empty clipboard read', async (
     hash,
     lastCopiedAt: '2026-12-20T10:00:00.000Z',
     expiresAt: '2027-01-20T10:00:00.000Z',
+    isPinned: false,
   });
 
   let now = new Date('2026-12-23T10:00:00.000Z');
@@ -426,6 +431,7 @@ test('does not complete the startup snapshot after failed clipboard reads', asyn
     hash,
     lastCopiedAt: '2026-12-20T10:00:00.000Z',
     expiresAt: '2027-01-20T10:00:00.000Z',
+    isPinned: false,
   });
   const interval = new ManualInterval();
   const errors: unknown[] = [];

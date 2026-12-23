@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 
 const IMAGE_FILENAME_PATTERN = /^[a-f0-9]{64}\.[a-f0-9-]{36}\.png$/;
@@ -45,6 +52,15 @@ export class ImageFileStore {
 
   async remove(filename: string): Promise<void> {
     await rm(this.getPath(filename), { force: true });
+  }
+
+  async listStoredImages(): Promise<string[]> {
+    const entries = await readdir(this.directory, { withFileTypes: true });
+    return entries
+      .filter(
+        (entry) => entry.isFile() && IMAGE_FILENAME_PATTERN.test(entry.name),
+      )
+      .map((entry) => entry.name);
   }
 
   private getPath(filename: string): string {

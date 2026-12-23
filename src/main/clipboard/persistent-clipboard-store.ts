@@ -3,17 +3,28 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { hashClipboardContent } from './content-processor';
 import { ImageFileStore } from './image-file-store';
-import type { ClipboardStore } from './clipboard-store';
-import type { NewClipboardItem, StoredClipboardItem } from './clipboard-types';
+import type { ClipboardHistoryStore } from './clipboard-store';
+import {
+  type ClipboardHistoryEntry,
+  parseClipboardHistoryFilters,
+  type ClipboardHistoryFilters,
+  type NewClipboardItem,
+  type StoredClipboardItem,
+} from './clipboard-types';
 
 interface SchemaMigration {
   version: number;
   sql: string;
 }
 
+interface PersistentClipboardStoreOptions {
+  onCleanupError?: (error: Error) => void;
+}
+
 const DATABASE_FILENAME = 'clipstack.sqlite3';
 const IMAGE_DIRECTORY_NAME = 'clipboard-images';
-const CURRENT_SCHEMA_VERSION = 1;
+const TEMPORARY_ENTRY_RETENTION_MS = 24 * 60 * 60 * 1000;
+const CURRENT_SCHEMA_VERSION = 2;
 
 const MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -44,6 +55,22 @@ const MIGRATIONS: readonly SchemaMigration[] = [
         ON clipboard_items(expires_at);
     `,
   },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE clipboard_items
+        ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0
+        CHECK (is_pinned IN (0, 1));
+
+      UPDATE clipboard_items
+      SET expires_at = strftime(
+        '%Y-%m-%dT%H:%M:%fZ',
+        last_copied_at,
+        '+24 hours'
+      )
+      WHERE expires_at IS NULL;
+    `,
+  },
 ];
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -72,7 +99,30 @@ const readNullableString = (
   return value;
 };
 
-export class PersistentClipboardStore implements ClipboardStore {
+const readBoolean = (record: Record<string, unknown>, key: string): boolean => {
+  const value = record[key];
+
+  if (value !== 0 && value !== 1) {
+    throw new Error(`Invalid clipboard database value for ${key}`);
+  }
+
+  return value === 1;
+};
+
+const expiresAfterRetention = (timestamp: string): string => {
+  const time = Date.parse(timestamp);
+
+  if (!Number.isFinite(time)) {
+    throw new TypeError('Invalid clipboard capture timestamp');
+  }
+
+  return new Date(time + TEMPORARY_ENTRY_RETENTION_MS).toISOString();
+};
+
+const escapeLikeQuery = (query: string): string =>
+  query.replace(/[\\%_]/g, '\\$&');
+
+export class PersistentClipboardStore implements ClipboardHistoryStore {
   readonly databasePath: string;
   readonly imageDirectory: string;
 
@@ -80,24 +130,52 @@ export class PersistentClipboardStore implements ClipboardStore {
   private readonly imageFiles: ImageFileStore;
   private readonly findStatement: Database.Statement<[string], unknown>;
   private readonly insertTextStatement: Database.Statement<
-    [string, string, string],
+    [string, string, string, string],
     unknown
   >;
   private readonly insertImageStatement: Database.Statement<
-    [string, string, string],
+    [string, string, string, string],
     unknown
   >;
   private readonly updateLastCopiedAtStatement: Database.Statement<
     [string, string],
     unknown
   >;
+  private readonly imagePathByHashStatement: Database.Statement<
+    [string],
+    unknown
+  >;
+  private readonly deleteByHashStatement: Database.Statement<[string], unknown>;
+  private readonly expiredItemsStatement: Database.Statement<[string], unknown>;
+  private readonly deleteExpiredItemsStatement: Database.Statement<
+    [string],
+    unknown
+  >;
+  private readonly setPinnedStatement: Database.Statement<
+    [number, string | null, string],
+    unknown
+  >;
+  private readonly pinnedStateStatement: Database.Statement<[string], unknown>;
+  private readonly imageReferenceStatement: Database.Statement<
+    [string],
+    unknown
+  >;
+  private readonly onCleanupError: (error: Error) => void;
 
-  static async create(userDataPath: string): Promise<PersistentClipboardStore> {
+  static async create(
+    userDataPath: string,
+    options: PersistentClipboardStoreOptions = {},
+  ): Promise<PersistentClipboardStore> {
     await mkdir(userDataPath, { recursive: true });
-    const store = new PersistentClipboardStore(userDataPath);
+    const onCleanupError =
+      options.onCleanupError ??
+      ((error: Error) =>
+        console.error('Clipboard image cleanup pending', error));
+    const store = new PersistentClipboardStore(userDataPath, onCleanupError);
 
     try {
       await store.imageFiles.initialize();
+      await store.recoverOrphanedImages();
       return store;
     } catch (error) {
       store.close();
@@ -105,10 +183,14 @@ export class PersistentClipboardStore implements ClipboardStore {
     }
   }
 
-  private constructor(userDataPath: string) {
+  private constructor(
+    userDataPath: string,
+    onCleanupError: (error: Error) => void,
+  ) {
     this.databasePath = path.join(userDataPath, DATABASE_FILENAME);
     this.imageDirectory = path.join(userDataPath, IMAGE_DIRECTORY_NAME);
     this.imageFiles = new ImageFileStore(this.imageDirectory);
+    this.onCleanupError = onCleanupError;
     this.database = new Database(this.databasePath);
 
     try {
@@ -119,25 +201,26 @@ export class PersistentClipboardStore implements ClipboardStore {
     }
 
     this.findStatement = this.database.prepare<[string], unknown>(`
-      SELECT hash, type, text_content, image_path, last_copied_at, expires_at
+      SELECT hash, type, text_content, image_path, last_copied_at, expires_at,
+        is_pinned
       FROM clipboard_items
       WHERE hash = ?
     `);
     this.insertTextStatement = this.database.prepare<
-      [string, string, string],
+      [string, string, string, string],
       unknown
     >(`
       INSERT INTO clipboard_items
         (hash, type, text_content, image_path, last_copied_at, expires_at)
-      VALUES (?, 'text', ?, NULL, ?, NULL)
+      VALUES (?, 'text', ?, NULL, ?, ?)
     `);
     this.insertImageStatement = this.database.prepare<
-      [string, string, string],
+      [string, string, string, string],
       unknown
     >(`
       INSERT INTO clipboard_items
         (hash, type, text_content, image_path, last_copied_at, expires_at)
-      VALUES (?, 'image', NULL, ?, ?, NULL)
+      VALUES (?, 'image', NULL, ?, ?, ?)
     `);
     this.updateLastCopiedAtStatement = this.database.prepare<
       [string, string],
@@ -146,6 +229,46 @@ export class PersistentClipboardStore implements ClipboardStore {
       UPDATE clipboard_items
       SET last_copied_at = ?
       WHERE hash = ?
+    `);
+    this.imagePathByHashStatement = this.database.prepare<[string], unknown>(`
+      SELECT image_path
+      FROM clipboard_items
+      WHERE hash = ?
+    `);
+    this.deleteByHashStatement = this.database.prepare<[string], unknown>(`
+      DELETE FROM clipboard_items
+      WHERE hash = ?
+    `);
+    this.expiredItemsStatement = this.database.prepare<[string], unknown>(`
+      SELECT hash, image_path
+      FROM clipboard_items
+      WHERE is_pinned = 0 AND expires_at IS NOT NULL AND expires_at <= ?
+    `);
+    this.deleteExpiredItemsStatement = this.database.prepare<
+      [string],
+      unknown
+    >(`
+      DELETE FROM clipboard_items
+      WHERE is_pinned = 0 AND expires_at IS NOT NULL AND expires_at <= ?
+    `);
+    this.setPinnedStatement = this.database.prepare<
+      [number, string | null, string],
+      unknown
+    >(`
+      UPDATE clipboard_items
+      SET is_pinned = ?, expires_at = ?
+      WHERE hash = ?
+    `);
+    this.pinnedStateStatement = this.database.prepare<[string], unknown>(`
+      SELECT is_pinned
+      FROM clipboard_items
+      WHERE hash = ?
+    `);
+    this.imageReferenceStatement = this.database.prepare<[string], unknown>(`
+      SELECT 1
+      FROM clipboard_items
+      WHERE type = 'image' AND image_path = ?
+      LIMIT 1
     `);
   }
 
@@ -163,6 +286,7 @@ export class PersistentClipboardStore implements ClipboardStore {
     const storedHash = readString(row, 'hash');
     const lastCopiedAt = readString(row, 'last_copied_at');
     const expiresAt = readNullableString(row, 'expires_at');
+    const isPinned = readBoolean(row, 'is_pinned');
     const type = readString(row, 'type');
     const textContent = readNullableString(row, 'text_content');
     const imagePath = readNullableString(row, 'image_path');
@@ -178,6 +302,7 @@ export class PersistentClipboardStore implements ClipboardStore {
         content: textContent,
         lastCopiedAt,
         expiresAt,
+        isPinned,
       };
 
       if (hashClipboardContent(item) !== storedHash) {
@@ -201,6 +326,7 @@ export class PersistentClipboardStore implements ClipboardStore {
         content,
         lastCopiedAt,
         expiresAt,
+        isPinned,
       };
 
       if (hashClipboardContent(item) !== storedHash) {
@@ -224,6 +350,7 @@ export class PersistentClipboardStore implements ClipboardStore {
           item.hash,
           item.content,
           item.lastCopiedAt,
+          expiresAfterRetention(item.lastCopiedAt),
         );
       });
       return;
@@ -234,7 +361,12 @@ export class PersistentClipboardStore implements ClipboardStore {
 
     try {
       this.runTransaction(() => {
-        this.insertImageStatement.run(item.hash, imagePath, item.lastCopiedAt);
+        this.insertImageStatement.run(
+          item.hash,
+          imagePath,
+          item.lastCopiedAt,
+          expiresAfterRetention(item.lastCopiedAt),
+        );
       });
     } catch (error) {
       try {
@@ -260,10 +392,222 @@ export class PersistentClipboardStore implements ClipboardStore {
     });
   }
 
+  async getHistory(
+    inputFilters: ClipboardHistoryFilters,
+  ): Promise<ClipboardHistoryEntry[]> {
+    const filters = parseClipboardHistoryFilters(inputFilters);
+    await this.expireEntries();
+
+    const conditions: string[] = [];
+    const parameters: string[] = [];
+
+    if (filters.type !== 'all') {
+      conditions.push('type = ?');
+      parameters.push(filters.type);
+    }
+
+    if (filters.query !== '') {
+      conditions.push(
+        "type = 'text' AND text_content LIKE ? ESCAPE '\\' COLLATE NOCASE",
+      );
+      parameters.push(`%${escapeLikeQuery(filters.query)}%`);
+    }
+
+    if (filters.fromDate !== '') {
+      const fromDate = new Date(`${filters.fromDate}T00:00:00`);
+      conditions.push('last_copied_at >= ?');
+      parameters.push(fromDate.toISOString());
+    }
+
+    if (filters.toDate !== '') {
+      const toDate = new Date(`${filters.toDate}T00:00:00`);
+      toDate.setDate(toDate.getDate() + 1);
+      conditions.push('last_copied_at < ?');
+      parameters.push(toDate.toISOString());
+    }
+
+    const query = `
+      SELECT hash, type, text_content, last_copied_at, expires_at, is_pinned
+      FROM clipboard_items
+      ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
+      ORDER BY last_copied_at DESC, hash DESC
+    `;
+    const rows: unknown[] = this.database.prepare(query).all(...parameters);
+    const items: ClipboardHistoryEntry[] = [];
+
+    for (const row of rows) {
+      if (!isRecord(row)) {
+        throw new Error('Invalid clipboard history row');
+      }
+
+      const hash = readString(row, 'hash');
+      const type = readString(row, 'type');
+      const content = readNullableString(row, 'text_content');
+      const lastCopiedAt = readString(row, 'last_copied_at');
+      const expiresAt = readNullableString(row, 'expires_at');
+      const isPinned = readBoolean(row, 'is_pinned');
+
+      if (type === 'text' && content !== null) {
+        const item: ClipboardHistoryEntry = {
+          hash,
+          type,
+          content,
+          lastCopiedAt,
+          expiresAt,
+          isPinned,
+        };
+
+        if (hashClipboardContent(item) !== hash) {
+          throw new Error(`Clipboard text hash mismatch for ${hash}`);
+        }
+        items.push(item);
+      } else if (type === 'image' && content === null) {
+        items.push({
+          hash,
+          type,
+          content: null,
+          lastCopiedAt,
+          expiresAt,
+          isPinned,
+        });
+      } else {
+        throw new Error(`Invalid clipboard history record for ${hash}`);
+      }
+    }
+
+    return items;
+  }
+
+  async setPinned(hash: string, isPinned: boolean): Promise<void> {
+    this.runTransaction(() => {
+      const row: unknown = this.pinnedStateStatement.get(hash);
+      if (!isRecord(row)) {
+        throw new Error(`Clipboard item not found: ${hash}`);
+      }
+      if (readBoolean(row, 'is_pinned') === isPinned) {
+        return;
+      }
+
+      const expiresAt = isPinned
+        ? null
+        : expiresAfterRetention(new Date().toISOString());
+      const result = this.setPinnedStatement.run(
+        isPinned ? 1 : 0,
+        expiresAt,
+        hash,
+      );
+
+      if (result.changes === 0) {
+        throw new Error(`Clipboard item not found: ${hash}`);
+      }
+    });
+  }
+
+  async deleteByHash(hash: string): Promise<void> {
+    let imagePath: string | null = null;
+    this.runTransaction(() => {
+      const row: unknown = this.imagePathByHashStatement.get(hash);
+      if (!isRecord(row)) {
+        throw new Error(`Clipboard item not found: ${hash}`);
+      }
+
+      imagePath = readNullableString(row, 'image_path');
+      const result = this.deleteByHashStatement.run(hash);
+      if (result.changes === 0) {
+        throw new Error(`Clipboard item not found: ${hash}`);
+      }
+    });
+
+    if (imagePath !== null) {
+      await this.removeImageIfUnreferenced(imagePath);
+    }
+  }
+
+  async expireEntries(now = new Date()): Promise<number> {
+    if (!Number.isFinite(now.getTime())) {
+      throw new TypeError('Invalid clipboard expiry time');
+    }
+
+    const timestamp = now.toISOString();
+    const rows: unknown[] = this.database
+      .transaction((): unknown[] => {
+        const expiredRows: unknown[] =
+          this.expiredItemsStatement.all(timestamp);
+        this.deleteExpiredItemsStatement.run(timestamp);
+        return expiredRows;
+      })
+      .immediate();
+    const imagePaths: string[] = [];
+
+    for (const row of rows) {
+      if (!isRecord(row)) {
+        throw new Error('Invalid expired clipboard database row');
+      }
+
+      const imagePath = readNullableString(row, 'image_path');
+      if (imagePath !== null) {
+        imagePaths.push(imagePath);
+      }
+    }
+
+    await this.removeDeletedImages(imagePaths);
+    return rows.length;
+  }
+
   close(): void {
     if (this.database.open) {
       this.database.close();
     }
+  }
+
+  private async removeDeletedImages(imagePaths: string[]): Promise<void> {
+    for (const imagePath of imagePaths) {
+      await this.removeImageIfUnreferenced(imagePath);
+    }
+  }
+
+  private async recoverOrphanedImages(): Promise<void> {
+    let imageFiles: string[];
+
+    try {
+      imageFiles = await this.imageFiles.listStoredImages();
+    } catch (error) {
+      this.reportCleanupFailure(this.imageDirectory, error);
+      return;
+    }
+
+    for (const imagePath of imageFiles) {
+      await this.removeImageIfUnreferenced(imagePath);
+    }
+  }
+
+  private async removeImageIfUnreferenced(imagePath: string): Promise<void> {
+    try {
+      if (this.imageReferenceStatement.get(imagePath) !== undefined) {
+        return;
+      }
+    } catch (error) {
+      this.reportCleanupFailure(imagePath, error);
+      return;
+    }
+
+    try {
+      await this.imageFiles.remove(imagePath);
+    } catch (error) {
+      this.reportCleanupFailure(imagePath, error);
+    }
+  }
+
+  private reportCleanupFailure(imagePath: string, error: unknown): void {
+    const targetPath = path.isAbsolute(imagePath)
+      ? imagePath
+      : path.join(this.imageDirectory, imagePath);
+    this.onCleanupError(
+      new AggregateError(
+        [error],
+        `Clipboard image cleanup pending for ${targetPath}`,
+      ),
+    );
   }
 
   private migrate(): void {

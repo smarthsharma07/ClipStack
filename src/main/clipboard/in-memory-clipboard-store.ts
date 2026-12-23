@@ -26,7 +26,10 @@ export class InMemoryClipboardStore implements ClipboardStore {
       throw new Error(`Clipboard item already exists: ${item.hash}`);
     }
 
-    this.items.set(item.hash, copyItem({ ...item, expiresAt: null }));
+    this.items.set(
+      item.hash,
+      copyItem({ ...item, expiresAt: null, isPinned: false }),
+    );
   }
 
   async updateLastCopiedAt(hash: string, lastCopiedAt: string): Promise<void> {

@@ -1,8 +1,270 @@
-body {
+:root {
+  color: #e5e7eb;
+  background: #101318;
   font-family:
-    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial,
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
     sans-serif;
-  margin: auto;
-  max-width: 38rem;
-  padding: 2rem;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 360px;
+  min-height: 100vh;
+  margin: 0;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+.app-shell {
+  width: min(960px, 100%);
+  margin: 0 auto;
+  padding: 36px 28px 24px;
+}
+
+.app-header,
+.history-heading,
+.history-item,
+.item-meta,
+.item-actions {
+  display: flex;
+  align-items: center;
+}
+
+.app-header,
+.history-heading,
+.history-item {
+  justify-content: space-between;
+}
+
+.app-header {
+  margin-bottom: 28px;
+}
+
+.eyebrow {
+  margin: 0 0 6px;
+  color: #929baa;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.13em;
+}
+
+h1,
+h2,
+p {
+  margin-top: 0;
+}
+
+h1 {
+  margin-bottom: 0;
+  font-size: 1.7rem;
+}
+
+h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.retention-note,
+.history-heading > span,
+.app-footer {
+  color: #929baa;
+  font-size: 0.82rem;
+}
+
+.retention-note {
+  margin: 0;
+}
+
+.history-filters {
+  display: grid;
+  grid-template-columns: minmax(180px, 2fr) repeat(3, minmax(110px, 1fr));
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.history-filters label {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 7px;
+  color: #aeb6c3;
+  font-size: 0.76rem;
+}
+
+.history-filters input,
+.history-filters select {
+  width: 100%;
+  min-height: 39px;
+  padding: 8px 10px;
+  color: #e5e7eb;
+  background: #191e26;
+  border: 1px solid #303846;
+  border-radius: 7px;
+}
+
+.history-filters input:focus,
+.history-filters select:focus {
+  border-color: #849bff;
+  outline: 2px solid #849bff44;
+}
+
+.history-heading {
+  min-height: 36px;
+  margin-bottom: 10px;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.history-item {
+  min-width: 0;
+  gap: 16px;
+  padding: 14px 15px;
+  background: #191e26;
+  border: 1px solid #2b323e;
+  border-radius: 9px;
+}
+
+.history-item-content {
+  min-width: 0;
+  flex: 1;
+}
+
+.item-meta {
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-bottom: 9px;
+  color: #939cab;
+  font-size: 0.76rem;
+}
+
+.type-badge,
+.pinned-badge {
+  padding: 3px 7px;
+  border-radius: 5px;
+  color: #d3dcff;
+  background: #303b5e;
+  font-size: 0.7rem;
+}
+
+.type-image {
+  color: #c7f1de;
+  background: #244539;
+}
+
+.pinned-badge {
+  color: #ffe1a1;
+  background: #554523;
+}
+
+.item-preview {
+  overflow-wrap: anywhere;
+  margin: 0;
+  color: #edf0f5;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.expiry-note {
+  margin: 7px 0 0;
+  color: #929baa;
+  font-size: 0.72rem;
+}
+
+.item-actions {
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.item-actions button {
+  min-height: 32px;
+  padding: 6px 9px;
+  color: #dce2ed;
+  background: #252c37;
+  border: 1px solid #394251;
+  border-radius: 6px;
+  font-size: 0.76rem;
+}
+
+.item-actions button:hover:not(:disabled) {
+  background: #323b4a;
+}
+
+.item-actions .delete-button {
+  color: #ffb4b4;
+}
+
+.empty-state {
+  padding: 30px 12px;
+  color: #929baa;
+  text-align: center;
+}
+
+.error-message {
+  padding: 10px 12px;
+  color: #ffd0d0;
+  background: #48272b;
+  border: 1px solid #6d3a40;
+  border-radius: 7px;
+}
+
+.app-footer {
+  margin-top: 24px;
+  text-align: right;
+}
+
+@media (max-width: 720px) {
+  .history-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .search-field {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 520px) {
+  .app-shell {
+    padding: 24px 14px 20px;
+  }
+
+  .app-header {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .history-item {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .item-actions {
+    align-self: flex-end;
+  }
 }
