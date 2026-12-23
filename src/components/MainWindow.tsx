@@ -1,35 +1,26 @@
 import { useEffect, useState } from 'react';
 import type {
-  ClipboardHistoryEntry,
-  ClipboardHistoryFilters,
   MonitoringStatus,
   StartupMode,
 } from '../main/clipboard/clipboard-types';
-import HistoryFilters from './HistoryFilters';
-import HistoryList from './HistoryList';
+import HistoryPage from './HistoryPage';
+import Icon from './Icon';
 import MonitoringControl from './MonitoringControl';
-import StartupPreference from './StartupPreference';
+import SettingsPage from './SettingsPage';
 
-const INITIAL_FILTERS: ClipboardHistoryFilters = {
-  query: '',
-  type: 'all',
-  fromDate: '',
-  toDate: '',
-};
-const HISTORY_REFRESH_INTERVAL_MS = 2000;
+type Destination = 'history' | 'pinned' | 'settings';
 
 function MainWindow() {
+  const [destination, setDestination] = useState<Destination>('history');
   const [electronVersion, setElectronVersion] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
   const [startupMode, setStartupMode] = useState<StartupMode | null>(null);
   const [monitoringStatus, setMonitoringStatus] =
     useState<MonitoringStatus | null>(null);
-  const [filters, setFilters] =
-    useState<ClipboardHistoryFilters>(INITIAL_FILTERS);
-  const [items, setItems] = useState<ClipboardHistoryEntry[]>([]);
-  const [busyHash, setBusyHash] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [success, setSuccess] = useState<string | null>(null);
+  const [isStartupUpdating, setIsStartupUpdating] = useState(false);
+  const [isMonitoringUpdating, setIsMonitoringUpdating] = useState(false);
 
   useEffect(() => {
     let isMounted = true;
@@ -45,7 +36,23 @@ function MainWindow() {
           setError(
             reason instanceof Error
               ? reason.message
-              : 'Unable to retrieve the Electron version',
+              : 'Unable to retrieve the application version',
+          );
+        }
+      },
+    );
+    window.clipStack.getAppVersion().then(
+      (version) => {
+        if (isMounted) {
+          setAppVersion(version);
+        }
+      },
+      (reason: unknown) => {
+        if (isMounted) {
+          setError(
+            reason instanceof Error
+              ? reason.message
+              : 'Unable to retrieve the application version',
           );
         }
       },
@@ -91,156 +98,149 @@ function MainWindow() {
     };
   }, []);
 
-  useEffect(() => {
-    let isMounted = true;
-    const timeout = setTimeout(() => {
-      setError(null);
-
-      window.clipStack.getHistory(filters).then(
-        (history) => {
-          if (isMounted) {
-            setItems(history);
-            setIsLoading(false);
-          }
-        },
-        (reason: unknown) => {
-          if (isMounted) {
-            setError(
-              reason instanceof Error
-                ? reason.message
-                : 'Unable to load clipboard history',
-            );
-            setIsLoading(false);
-          }
-        },
-      );
-    }, 150);
-
-    return () => {
-      isMounted = false;
-      clearTimeout(timeout);
-    };
-  }, [filters, refreshKey]);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setRefreshKey((key) => key + 1);
-    }, HISTORY_REFRESH_INTERVAL_MS);
-
-    return () => clearInterval(interval);
-  }, []);
-
-  const performAction = async (
-    hash: string,
-    action: () => Promise<void>,
-  ): Promise<void> => {
-    setBusyHash(hash);
-    setError(null);
-
-    try {
-      await action();
-      setRefreshKey((key) => key + 1);
-    } catch (reason) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : 'Clipboard history action failed',
-      );
-    } finally {
-      setBusyHash(null);
+  const updateStartupMode = async (mode: StartupMode): Promise<void> => {
+    if (isStartupUpdating) {
+      return;
     }
-  };
-
-  const togglePinned = (item: ClipboardHistoryEntry) =>
-    performAction(item.hash, () =>
-      window.clipStack.setPinned(item.hash, !item.isPinned),
-    );
-
-  const deleteItem = (item: ClipboardHistoryEntry) =>
-    performAction(item.hash, () =>
-      window.clipStack.deleteHistoryItem(item.hash),
-    );
-
-  const restoreItem = (item: ClipboardHistoryEntry) =>
-    performAction(item.hash, () =>
-      window.clipStack.restoreToClipboard(item.hash),
-    );
-
-  const updateStartupMode = async (mode: StartupMode) => {
+    setIsStartupUpdating(true);
+    setError(null);
+    setSuccess(null);
     try {
       await window.clipStack.setStartupMode(mode);
       setStartupMode(mode);
+      setSuccess('Windows startup preference saved.');
     } catch (reason) {
       setError(
         reason instanceof Error
           ? reason.message
           : 'Unable to update startup preference',
       );
+    } finally {
+      setIsStartupUpdating(false);
     }
   };
 
-  const toggleMonitoring = async () => {
-    if (!monitoringStatus) {
+  const toggleMonitoring = async (): Promise<void> => {
+    if (!monitoringStatus || isMonitoringUpdating) {
       return;
     }
-
+    setIsMonitoringUpdating(true);
+    setError(null);
+    setSuccess(null);
     try {
-      await window.clipStack.setMonitoringPaused(!monitoringStatus.isPaused);
+      const status = await window.clipStack.setMonitoringPaused(
+        !monitoringStatus.isPaused,
+      );
+      setMonitoringStatus(status);
+      setSuccess(
+        status.isPaused
+          ? 'Clipboard monitoring paused.'
+          : 'Clipboard monitoring resumed.',
+      );
     } catch (reason) {
       setError(
         reason instanceof Error
           ? reason.message
           : 'Unable to change monitoring status',
       );
+    } finally {
+      setIsMonitoringUpdating(false);
     }
   };
 
   return (
-    <main className="app-shell">
-      <header className="app-header">
-        <div>
-          <p className="eyebrow">CLIPSTACK</p>
-          <h1>Clipboard history</h1>
+    <div className="app-shell">
+      <aside className="app-sidebar">
+        <div className="brand">
+          <span className="brand-mark">
+            <Icon name="clipboard" size={21} />
+          </span>
+          <span className="brand-name">ClipStack</span>
         </div>
-        <p className="retention-note">Temporary items expire after 24 hours.</p>
-      </header>
-      <section className="app-controls" aria-label="Application settings">
-        <MonitoringControl
-          status={monitoringStatus}
-          onToggle={() => void toggleMonitoring()}
-        />
-        {startupMode && (
-          <StartupPreference
-            value={startupMode}
-            onChange={(mode) => void updateStartupMode(mode)}
+
+        <nav className="primary-navigation" aria-label="Main navigation">
+          <button
+            type="button"
+            className={`navigation-item${destination === 'history' ? ' is-active' : ''}`}
+            aria-current={destination === 'history' ? 'page' : undefined}
+            aria-label="History"
+            title="History"
+            onClick={() => setDestination('history')}
+          >
+            <Icon name="history" />
+            <span>History</span>
+          </button>
+          <button
+            type="button"
+            className={`navigation-item${destination === 'pinned' ? ' is-active' : ''}`}
+            aria-current={destination === 'pinned' ? 'page' : undefined}
+            aria-label="Pinned"
+            title="Pinned"
+            onClick={() => setDestination('pinned')}
+          >
+            <Icon name="pin" />
+            <span>Pinned</span>
+          </button>
+        </nav>
+
+        <div className="sidebar-spacer" />
+
+        <section className="sidebar-monitoring" aria-label="Monitoring status">
+          <p className="sidebar-section-label">CLIPBOARD MONITORING</p>
+          <MonitoringControl
+            status={monitoringStatus}
+            onToggle={() => void toggleMonitoring()}
+            compact
+            showControl={false}
           />
+        </section>
+
+        <nav className="secondary-navigation" aria-label="Preferences">
+          <button
+            type="button"
+            className={`navigation-item${destination === 'settings' ? ' is-active' : ''}`}
+            aria-current={destination === 'settings' ? 'page' : undefined}
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => setDestination('settings')}
+          >
+            <Icon name="settings" />
+            <span>Settings</span>
+          </button>
+        </nav>
+
+        <p className="sidebar-version">Electron {electronVersion ?? '…'}</p>
+      </aside>
+
+      <div className="app-content">
+        {destination === 'settings' ? (
+          <SettingsPage
+            startupMode={startupMode}
+            appVersion={appVersion}
+            electronVersion={electronVersion}
+            error={error}
+            success={success}
+            isStartupUpdating={isStartupUpdating}
+            monitoringStatus={monitoringStatus}
+            isMonitoringUpdating={isMonitoringUpdating}
+            onMonitoringToggle={() => void toggleMonitoring()}
+            onStartupModeChange={(mode) => void updateStartupMode(mode)}
+          />
+        ) : (
+          <>
+            {error && (
+              <p className="global-error" role="alert">
+                {error}
+              </p>
+            )}
+            <HistoryPage
+              key={destination}
+              pinnedOnly={destination === 'pinned'}
+            />
+          </>
         )}
-      </section>
-      <HistoryFilters filters={filters} onChange={setFilters} />
-      {error && (
-        <p className="error-message" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="history-heading">
-        <h2>Recent items</h2>
-        {isLoading && <span>Loading…</span>}
       </div>
-      {isLoading ? (
-        <p className="empty-state">Loading clipboard history…</p>
-      ) : (
-        <HistoryList
-          items={items}
-          busyHash={busyHash}
-          onTogglePinned={(item) => void togglePinned(item)}
-          onDelete={(item) => void deleteItem(item)}
-          onRestore={(item) => void restoreItem(item)}
-        />
-      )}
-      <footer className="app-footer">
-        Electron {electronVersion ?? 'Loading…'}
-      </footer>
-    </main>
+    </div>
   );
 }
 

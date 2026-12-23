@@ -341,10 +341,10 @@ function createWindow(options: {
 }): BrowserWindow {
   const isPanel = options.panel === true;
   const window = new BrowserWindow({
-    width: isPanel ? 420 : 800,
-    height: isPanel ? 620 : 600,
-    minWidth: isPanel ? 360 : 540,
-    minHeight: isPanel ? 420 : 420,
+    width: isPanel ? 420 : 1320,
+    height: isPanel ? 620 : 820,
+    minWidth: isPanel ? 360 : 960,
+    minHeight: isPanel ? 420 : 640,
     show: options.show,
     frame: !isPanel,
     resizable: !isPanel,
@@ -506,12 +506,33 @@ registerTrustedHandler('app:get-electron-version', (_event, ...args) => {
   return process.versions.electron;
 });
 
+registerTrustedHandler('app:get-version', (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+  return app.getVersion();
+});
+
 registerTrustedHandler('clipboard:get-history', (_event, ...args) => {
   if (args.length !== 1) {
     throw new TypeError('History filters are required');
   }
   return getClipboardStore().getHistory(parseClipboardHistoryFilters(args[0]));
 });
+
+registerTrustedHandler(
+  'clipboard:get-image-preview',
+  async (_event, ...args) => {
+    if (args.length !== 1) {
+      throw new TypeError('A clipboard image hash is required');
+    }
+    const item = await getClipboardStore().findByHash(assertHash(args[0]));
+    if (!item || item.type !== 'image') {
+      throw new Error('Clipboard image not found');
+    }
+    return Uint8Array.from(item.content);
+  },
+);
 
 registerTrustedHandler('clipboard:set-pinned', (_event, ...args) => {
   if (args.length !== 2 || typeof args[1] !== 'boolean') {

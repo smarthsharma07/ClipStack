@@ -19,9 +19,11 @@ declare global {
   interface Window {
     clipStack: {
       getElectronVersion: () => Promise<string>;
+      getAppVersion: () => Promise<string>;
       getHistory: (
         filters: ClipboardHistoryFilters,
       ) => Promise<ClipboardHistoryEntry[]>;
+      getImagePreview: (hash: string) => Promise<Uint8Array>;
       setPinned: (hash: string, isPinned: boolean) => Promise<void>;
       deleteHistoryItem: (hash: string) => Promise<void>;
       restoreToClipboard: (hash: string) => Promise<void>;

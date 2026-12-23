@@ -869,6 +869,10 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
       parameters.push(filters.type);
     }
 
+    if (filters.pinnedOnly) {
+      conditions.push('is_pinned = 1');
+    }
+
     if (filters.query !== '') {
       conditions.push(
         "type = 'text' AND text_content LIKE ? ESCAPE '\\' COLLATE NOCASE",
@@ -894,8 +898,13 @@ export class PersistentClipboardStore implements ClipboardHistoryStore {
       FROM clipboard_items
       ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
       ORDER BY last_copied_at DESC, hash DESC
+      ${filters.limit === undefined ? '' : 'LIMIT ?'}
     `;
-    const rows: unknown[] = this.database.prepare(query).all(...parameters);
+    const queryParameters =
+      filters.limit === undefined ? parameters : [...parameters, filters.limit];
+    const rows: unknown[] = this.database
+      .prepare(query)
+      .all(...queryParameters);
     const items: ClipboardHistoryEntry[] = [];
 
     for (const row of rows) {

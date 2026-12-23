@@ -224,6 +224,15 @@ const clipStackApi: Window['clipStack'] = {
 
     return version;
   },
+  async getAppVersion(): Promise<string> {
+    const version: unknown = await ipcRenderer.invoke('app:get-version');
+
+    if (typeof version !== 'string' || version.length === 0) {
+      throw new TypeError('Invalid application version response');
+    }
+
+    return version;
+  },
   async getHistory(
     filters: ClipboardHistoryFilters,
   ): Promise<ClipboardHistoryEntry[]> {
@@ -237,6 +246,19 @@ const clipStackApi: Window['clipStack'] = {
     }
 
     return result.map(parseClipboardHistoryEntry);
+  },
+  async getImagePreview(hash: string): Promise<Uint8Array> {
+    if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
+      throw new TypeError('Invalid clipboard image hash');
+    }
+    const result: unknown = await ipcRenderer.invoke(
+      'clipboard:get-image-preview',
+      hash,
+    );
+    if (!(result instanceof Uint8Array) || result.byteLength === 0) {
+      throw new TypeError('Invalid clipboard image preview response');
+    }
+    return new Uint8Array(result);
   },
   async setPinned(hash: string, isPinned: boolean): Promise<void> {
     await ipcRenderer.invoke('clipboard:set-pinned', hash, isPinned);

@@ -20,11 +20,15 @@ export type ClipboardHistoryEntry = Omit<
 > &
   ({ type: 'text'; content: string } | { type: 'image'; content: null });
 
+export const MAX_CLIPBOARD_HISTORY_RESULTS = 100;
+
 export interface ClipboardHistoryFilters {
   query: string;
   type: ClipboardItemType | 'all';
   fromDate: string;
   toDate: string;
+  pinnedOnly?: boolean;
+  limit?: number;
 }
 
 export type StartupMode = 'automatic' | 'semi-auto' | 'manual';
@@ -64,13 +68,22 @@ export const parseClipboardHistoryFilters = (
     throw new TypeError('Invalid clipboard history filters');
   }
 
-  const allowedKeys = new Set(['query', 'type', 'fromDate', 'toDate']);
+  const allowedKeys = new Set([
+    'query',
+    'type',
+    'fromDate',
+    'toDate',
+    'pinnedOnly',
+    'limit',
+  ]);
 
   if (Object.keys(value).some((key) => !allowedKeys.has(key))) {
     throw new TypeError('Unexpected clipboard history filter');
   }
 
   const { query, type, fromDate, toDate } = value;
+  const pinnedOnly = value.pinnedOnly === undefined ? false : value.pinnedOnly;
+  const limit = value.limit;
 
   if (typeof query !== 'string' || query.length > 500) {
     throw new TypeError('Invalid clipboard search query');
@@ -89,11 +102,32 @@ export const parseClipboardHistoryFilters = (
     throw new TypeError('Invalid clipboard history date filter');
   }
 
+  if (typeof pinnedOnly !== 'boolean') {
+    throw new TypeError('Invalid pinned clipboard filter');
+  }
+
+  if (
+    limit !== undefined &&
+    (typeof limit !== 'number' ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > MAX_CLIPBOARD_HISTORY_RESULTS)
+  ) {
+    throw new TypeError('Invalid clipboard history limit');
+  }
+
   if (fromDate !== '' && toDate !== '' && fromDate > toDate) {
     throw new TypeError(
       'Clipboard history start date must not be after end date',
     );
   }
 
-  return { query, type, fromDate, toDate };
+  return {
+    query,
+    type,
+    fromDate,
+    toDate,
+    pinnedOnly,
+    ...(limit === undefined ? {} : { limit }),
+  };
 };

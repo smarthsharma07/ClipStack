@@ -1,4 +1,5 @@
 import type { ClipboardHistoryFilters as ClipboardHistoryFilterValues } from '../main/clipboard/clipboard-types';
+import Icon from './Icon';
 
 interface HistoryFiltersProps {
   filters: ClipboardHistoryFilterValues;
@@ -16,14 +17,17 @@ function HistoryFilters({ filters, onChange }: HistoryFiltersProps) {
   return (
     <section className="history-filters" aria-label="Clipboard history filters">
       <label className="search-field">
-        <span>Search text</span>
-        <input
-          type="search"
-          maxLength={500}
-          placeholder="Find copied text"
-          value={filters.query}
-          onChange={(event) => update('query', event.currentTarget.value)}
-        />
+        <span className="visually-hidden">Search text</span>
+        <div className="search-control">
+          <Icon name="search" size={17} />
+          <input
+            type="search"
+            maxLength={500}
+            placeholder="Search your clipboard"
+            value={filters.query}
+            onChange={(event) => update('query', event.currentTarget.value)}
+          />
+        </div>
       </label>
       <label>
         <span>Type</span>

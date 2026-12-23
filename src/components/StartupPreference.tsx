@@ -3,14 +3,20 @@ import type { StartupMode } from '../main/clipboard/clipboard-types';
 interface StartupPreferenceProps {
   value: StartupMode;
   onChange: (mode: StartupMode) => void;
+  disabled?: boolean;
 }
 
-function StartupPreference({ value, onChange }: StartupPreferenceProps) {
+function StartupPreference({
+  value,
+  onChange,
+  disabled = false,
+}: StartupPreferenceProps) {
   return (
     <label className="startup-preference">
       <span>Start with Windows</span>
       <select
         value={value}
+        disabled={disabled}
         onChange={(event) => {
           const mode = event.currentTarget.value;
           if (

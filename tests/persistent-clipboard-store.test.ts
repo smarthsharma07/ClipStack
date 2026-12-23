@@ -15,6 +15,7 @@ import path from 'node:path';
 import { hashClipboardContent } from '../src/main/clipboard/content-processor';
 import { ImageFileStore } from '../src/main/clipboard/image-file-store';
 import { PersistentClipboardStore } from '../src/main/clipboard/persistent-clipboard-store';
+import { parseClipboardHistoryFilters } from '../src/main/clipboard/clipboard-types';
 import type { NewClipboardItem } from '../src/main/clipboard/clipboard-types';
 import {
   createTestStore,
@@ -64,6 +65,31 @@ const failRemovalOf = (filename: string): (() => void) => {
     ImageFileStore.prototype.remove = originalRemove;
   };
 };
+
+test('clipboard history filters validate the pinned-only option', () => {
+  const filters = {
+    query: '',
+    type: 'all',
+    fromDate: '',
+    toDate: '',
+  };
+  assert.equal(
+    parseClipboardHistoryFilters({ ...filters, pinnedOnly: true }).pinnedOnly,
+    true,
+  );
+  assert.throws(
+    () => parseClipboardHistoryFilters({ ...filters, pinnedOnly: 'yes' }),
+    /pinned clipboard filter/,
+  );
+  assert.throws(
+    () => parseClipboardHistoryFilters({ ...filters, limit: 0 }),
+    /history limit/,
+  );
+  assert.throws(
+    () => parseClipboardHistoryFilters({ ...filters, limit: 101 }),
+    /history limit/,
+  );
+});
 
 test('reopens the database and recovers persisted text and image content', async (t) => {
   const tempRoot = await mkdtemp(path.join(tmpdir(), 'clipstack-store-'));
@@ -322,6 +348,21 @@ test('retrieves history newest first with text, type, and date filters', async (
   assert.deepEqual(
     history.map((item) => item.hash),
     [literalSearchText.hash, newerText.hash, image.hash, olderText.hash],
+  );
+  const recentHistory = await store.getHistory({ ...filters, limit: 2 });
+  assert.deepEqual(
+    recentHistory.map((item) => item.hash),
+    [literalSearchText.hash, newerText.hash],
+  );
+
+  await store.setPinned(olderText.hash, true);
+  const pinnedResults = await store.getHistory({
+    ...filters,
+    pinnedOnly: true,
+  });
+  assert.deepEqual(
+    pinnedResults.map((item) => item.hash),
+    [olderText.hash],
   );
 
   const searchResults = await store.getHistory({
