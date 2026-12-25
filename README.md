@@ -119,7 +119,8 @@ directory and requires no account or cloud service.
 - Clipboard history and settings are stored locally with no cloud
   synchronization or server-side storage.
 - Renderers run with `contextIsolation: true`, `nodeIntegration: false`, and
-  `sandbox: true`.
+  `sandbox: true`, and packaged builds remove the developer menu bar and block
+  DevTools shortcuts while keeping native right-click editing on text inputs.
 - **Security boundary:** Windows DPAPI-backed local key protection via Electron
   `safeStorage` protects stored data against offline disk theft and other OS
   users, but not against arbitrary processes running under the same Windows user
@@ -135,7 +136,7 @@ directory and requires no account or cloud service.
 
 ## Project status
 
-ClipStack `1.0.0` is at Release Candidate stage with 81 passing automated tests
+ClipStack `1.0.0` is at Release Candidate stage with 83 passing automated tests
 and verified Windows Electron Forge packaging.
 
 ## License
