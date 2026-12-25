@@ -21,8 +21,8 @@ interface AppSettingsData {
 }
 
 interface AppSettingsOptions {
-  getLegacyStartupMode: () => unknown;
-  clearLegacyStartupMode: () => void;
+  getLegacyStartupMode?: () => unknown;
+  clearLegacyStartupMode?: () => void;
   onError: (error: Error) => void;
 }
 
@@ -87,10 +87,11 @@ const parseSettings = (
 
 export class AppSettings {
   private readonly filePath: string;
-  private readonly getLegacyStartupMode: () => unknown;
-  private readonly clearLegacyStartupMode: () => void;
+  private readonly getLegacyStartupMode?: () => unknown;
+  private readonly clearLegacyStartupMode?: () => void;
   private readonly onError: (error: Error) => void;
   private writeQueue: Promise<void> = Promise.resolve();
+  private pendingLegacyMigration = false;
 
   private constructor(userDataPath: string, options: AppSettingsOptions) {
     this.filePath = path.join(userDataPath, SETTINGS_FILENAME);
@@ -215,6 +216,11 @@ export class AppSettings {
   }
 
   private async migrateLegacyPreference(): Promise<void> {
+    if (!this.getLegacyStartupMode) {
+      this.pendingLegacyMigration = true;
+      return;
+    }
+
     try {
       const legacyMode = this.getLegacyStartupMode();
       if (!isStartupMode(legacyMode)) {
@@ -232,6 +238,41 @@ export class AppSettings {
     try {
       await this.write(this.currentSettings);
       this.clearLegacyPreference();
+    } catch (error) {
+      this.report(error, 'Unable to persist migrated ClipStack settings');
+    }
+  }
+
+  async completeDeferredLegacyMigration(
+    getLegacyStartupMode: () => unknown,
+    clearLegacyStartupMode: () => void,
+  ): Promise<void> {
+    if (!this.pendingLegacyMigration) {
+      return;
+    }
+    this.pendingLegacyMigration = false;
+
+    let legacyMode: StartupMode = 'manual';
+    try {
+      const candidate = getLegacyStartupMode();
+      if (!isStartupMode(candidate)) {
+        throw new TypeError('Invalid legacy Windows startup preference');
+      }
+      legacyMode = candidate;
+    } catch (error) {
+      this.report(error, 'Unable to migrate the saved startup preference');
+    }
+
+    try {
+      await this.updateSettings((settings) => ({
+        ...settings,
+        startupMode: legacyMode,
+      }));
+      try {
+        clearLegacyStartupMode();
+      } catch (error) {
+        this.report(error, 'Unable to clear the migrated startup preference');
+      }
     } catch (error) {
       this.report(error, 'Unable to persist migrated ClipStack settings');
     }
@@ -268,6 +309,9 @@ export class AppSettings {
   }
 
   private clearLegacyPreference(): void {
+    if (!this.clearLegacyStartupMode) {
+      return;
+    }
     try {
       this.clearLegacyStartupMode();
     } catch (error) {

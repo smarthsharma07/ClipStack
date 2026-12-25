@@ -32,13 +32,13 @@ interface PersistentClipboardStoreOptions {
   onCleanupError?: (error: Error) => void;
 }
 
-const DATABASE_FILENAME = 'clipstack.encrypted.sqlite3';
-const IMAGE_DIRECTORY_NAME = 'clipboard-images-encrypted';
+export const DATABASE_FILENAME = 'clipstack.encrypted.sqlite3';
+export const IMAGE_DIRECTORY_NAME = 'clipboard-images-encrypted';
 const LEGACY_DATABASE_FILENAME = 'clipstack.sqlite3';
 const LEGACY_IMAGE_DIRECTORY_NAME = 'clipboard-images';
 const LEGACY_IMAGE_FILENAME_PATTERN = /^[a-f0-9]{64}\.[a-f0-9-]{36}\.png$/;
 const TEMPORARY_ENTRY_RETENTION_MS = 24 * 60 * 60 * 1000;
-const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 3;
 const SQLCIPHER_PROFILE = "cipher='sqlcipher'";
 const SQLCIPHER_COMPATIBILITY = 'legacy=4';
 
@@ -140,7 +140,7 @@ const readBoolean = (record: Record<string, unknown>, key: string): boolean => {
 const isMissingFileError = (error: unknown): error is NodeJS.ErrnoException =>
   error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
-const configureEncryptedDatabase = (
+export const configureEncryptedDatabase = (
   database: Database.Database,
   key: Uint8Array,
 ): void => {

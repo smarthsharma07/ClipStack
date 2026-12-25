@@ -12,6 +12,13 @@ import type {
   QuotaUpdateResult,
   StorageStatistics,
 } from './main/storage/storage-types';
+import type { RecoveryModeStatus } from './main/recovery/startup-recovery';
+import type {
+  BackupRestoreResult,
+  BackupSummary,
+  BackupVerificationResult,
+  PortableExportResult,
+} from './main/backup/backup-types';
 
 export {};
 
@@ -45,6 +52,24 @@ declare global {
       onStorageStatisticsChanged: (
         listener: (statistics: StorageStatistics) => void,
       ) => () => void;
+      getRecoveryStatus: () => Promise<RecoveryModeStatus | null>;
+      retryRecoveryStartup: () => Promise<RecoveryModeStatus | null>;
+      listBackups: () => Promise<BackupSummary[]>;
+      createBackupNow: () => Promise<BackupSummary>;
+      verifyAutomaticBackup: (
+        backupId: string,
+      ) => Promise<BackupVerificationResult>;
+      exportBackupWithPassword: (
+        password: string,
+      ) => Promise<PortableExportResult>;
+      exportBackupWithRecoveryKey: () => Promise<PortableExportResult>;
+      restoreAutomaticBackup: (
+        backupId: string,
+      ) => Promise<BackupRestoreResult>;
+      restorePortableBackup: (
+        mode: 'password' | 'recovery-key',
+        secret: string,
+      ) => Promise<BackupRestoreResult>;
     };
   }
 }

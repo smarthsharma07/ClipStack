@@ -30,11 +30,17 @@ import type {
 } from './main/clipboard/clipboard-types';
 import { PersistentClipboardStore } from './main/clipboard/persistent-clipboard-store';
 import { StorageQuotaManager } from './main/storage/storage-quota-manager';
-import {
-  hasEncryptedStoreArtifacts,
-  LocalKeyStore,
-} from './main/security/local-key-store';
+import { LocalKeyStore } from './main/security/local-key-store';
 import { SafeStorageKeyProtector } from './main/security/safe-storage-key-protector';
+import { runStartupRecovery } from './main/recovery/startup-recovery';
+import type { RecoveryModeStatus } from './main/recovery/startup-recovery';
+import { BackupManager } from './main/backup/backup-manager';
+import { restoreFromEncryptedBackup } from './main/backup/backup-restore';
+import type { BackupCredential } from './main/backup/backup-crypto';
+import type {
+  BackupRestoreResult,
+  PortableExportResult,
+} from './main/backup/backup-types';
 import {
   MAX_NORMAL_QUOTA_BYTES,
   MIN_NORMAL_QUOTA_BYTES,
@@ -64,11 +70,13 @@ const singleInstance = started
 const getMainWindowHtmlPath = () =>
   path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`);
 
-const isAllowedPanelQuery = (searchParams: URLSearchParams): boolean => {
+const isAllowedWindowQuery = (searchParams: URLSearchParams): boolean => {
   const entries = Array.from(searchParams.entries());
   return (
     entries.length === 0 ||
-    (entries.length === 1 && entries[0][0] === 'panel' && entries[0][1] === '1')
+    (entries.length === 1 &&
+      ((entries[0][0] === 'panel' && entries[0][1] === '1') ||
+        (entries[0][0] === 'recovery' && entries[0][1] === '1')))
   );
 };
 
@@ -121,7 +129,7 @@ const isTrustedRenderer = (event: IpcMainInvokeEvent): boolean => {
   }
 
   const senderUrl = new URL(senderFrame.url);
-  if (!isAllowedPanelQuery(senderUrl.searchParams) || senderUrl.hash !== '') {
+  if (!isAllowedWindowQuery(senderUrl.searchParams) || senderUrl.hash !== '') {
     return false;
   }
 
@@ -173,7 +181,11 @@ let appSettings: AppSettings | null = null;
 let localKeyStore: LocalKeyStore | null = null;
 let monitoringLifecycle: MonitoringLifecycle | null = null;
 let storageQuotaManager: StorageQuotaManager | null = null;
+let backupManager: BackupManager | null = null;
 let storageState: StorageState = 'normal';
+let recoveryModeStatus: RecoveryModeStatus | null = null;
+let recoveryWindow: BrowserWindow | null = null;
+let powerMonitorAttached = false;
 let isQuitting = false;
 
 const getClipboardStore = (): PersistentClipboardStore => {
@@ -338,13 +350,15 @@ async function setMonitoringPaused(
 function createWindow(options: {
   show: boolean;
   panel?: boolean;
+  recovery?: boolean;
 }): BrowserWindow {
   const isPanel = options.panel === true;
+  const isRecovery = options.recovery === true;
   const window = new BrowserWindow({
-    width: isPanel ? 420 : 1320,
-    height: isPanel ? 620 : 820,
-    minWidth: isPanel ? 360 : 960,
-    minHeight: isPanel ? 420 : 640,
+    width: isPanel ? 420 : isRecovery ? 760 : 1320,
+    height: isPanel ? 620 : isRecovery ? 620 : 820,
+    minWidth: isPanel ? 360 : isRecovery ? 600 : 960,
+    minHeight: isPanel ? 420 : isRecovery ? 480 : 640,
     show: options.show,
     frame: !isPanel,
     resizable: !isPanel,
@@ -364,15 +378,20 @@ function createWindow(options: {
     const rendererUrl = new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
     if (isPanel) {
       rendererUrl.searchParams.set('panel', '1');
+    } else if (isRecovery) {
+      rendererUrl.searchParams.set('recovery', '1');
     }
     void window.loadURL(rendererUrl.href).catch((error: unknown) => {
       console.error('Failed to load ClipStack renderer', error);
     });
   } else {
+    const query: Record<string, string> | undefined = isPanel
+      ? { panel: '1' }
+      : isRecovery
+        ? { recovery: '1' }
+        : undefined;
     void window
-      .loadFile(getMainWindowHtmlPath(), {
-        query: isPanel ? { panel: '1' } : undefined,
-      })
+      .loadFile(getMainWindowHtmlPath(), { query })
       .catch((error: unknown) => {
         console.error('Failed to load ClipStack renderer', error);
       });
@@ -383,7 +402,7 @@ function createWindow(options: {
   }
 
   window.on('close', (event) => {
-    if (!isQuitting) {
+    if (!isQuitting && !isRecovery) {
       event.preventDefault();
       window.hide();
     }
@@ -394,6 +413,13 @@ function createWindow(options: {
       if (panelWindow === window) {
         panelWindow = null;
       }
+    } else if (isRecovery) {
+      if (recoveryWindow === window) {
+        recoveryWindow = null;
+        if (recoveryModeStatus !== null && !isQuitting) {
+          app.quit();
+        }
+      }
     } else if (mainWindow === window) {
       mainWindow = null;
     }
@@ -401,7 +427,24 @@ function createWindow(options: {
   return window;
 }
 
+function showRecoveryWindow(): void {
+  if (!recoveryWindow || recoveryWindow.isDestroyed()) {
+    recoveryWindow = createWindow({ show: true, recovery: true });
+  } else {
+    if (recoveryWindow.isMinimized()) {
+      recoveryWindow.restore();
+    } else {
+      recoveryWindow.show();
+    }
+    recoveryWindow.focus();
+  }
+}
+
 function showMainWindow(): void {
+  if (recoveryModeStatus !== null) {
+    showRecoveryWindow();
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindow = createWindow({ show: true });
   } else {
@@ -644,121 +687,391 @@ registerTrustedHandler('storage:confirm-cleanup', async (_event, ...args) => {
   return getStorageQuotaManager().confirmCleanup(assertCleanupHashes(args[0]));
 });
 
-app
-  .whenReady()
-  .then(async () => {
-    if (!singleInstance) {
-      return;
-    }
+registerTrustedHandler('recovery:get-status', (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+  return recoveryModeStatus;
+});
 
-    const userDataPath = app.getPath('userData');
-    localKeyStore = await LocalKeyStore.create(userDataPath, {
+registerTrustedHandler('recovery:retry-startup', async (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+  if (recoveryModeStatus === null) {
+    return null;
+  }
+  await initializeApplication(app.getPath('userData'));
+  return recoveryModeStatus;
+});
+
+const assertBackupId = (value: unknown): string => {
+  if (
+    typeof value !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+      value,
+    )
+  ) {
+    throw new TypeError('Invalid backup identifier');
+  }
+  return value;
+};
+
+const getBackupManager = (): BackupManager => {
+  if (backupManager) {
+    return backupManager;
+  }
+  return new BackupManager({
+    userDataPath: app.getPath('userData'),
+    getStore: () => clipboardStore,
+    getLocalKey: () => (localKeyStore ? localKeyStore.getKey() : null),
+    onError: reportLifecycleError,
+  });
+};
+
+const stopActiveServicesForRestore = (): void => {
+  clipboardMonitor?.stop();
+  clipboardMonitor = null;
+  if (expirySweepTimer) {
+    clearInterval(expirySweepTimer);
+    expirySweepTimer = null;
+  }
+  storageQuotaManager?.stop();
+  storageQuotaManager = null;
+  backupManager?.stop();
+  backupManager = null;
+  clipboardStore?.close();
+  clipboardStore = null;
+};
+
+const executeBackupRestore = async (
+  backupFilePath: string,
+  credential: BackupCredential,
+): Promise<BackupRestoreResult> => {
+  const userDataPath = app.getPath('userData');
+  let keyStoreForRestore = localKeyStore;
+  if (!keyStoreForRestore) {
+    keyStoreForRestore = await LocalKeyStore.create(userDataPath, {
       protector: new SafeStorageKeyProtector(),
-      hasEncryptedData: await hasEncryptedStoreArtifacts(userDataPath),
+      hasEncryptedData: false,
     });
-    const encryptionKey = localKeyStore.getKey();
-    let store: PersistentClipboardStore;
-    try {
-      store = await PersistentClipboardStore.create(userDataPath, {
-        encryptionKey,
-        onCleanupError: reportLifecycleError,
-      });
-    } finally {
-      encryptionKey.fill(0);
-    }
-    clipboardStore = store;
-    appSettings = await AppSettings.create(userDataPath, {
-      getLegacyStartupMode: () => store.getLegacyStartupMode(),
-      clearLegacyStartupMode: () => store.clearLegacyStartupMode(),
-      onError: reportLifecycleError,
+    localKeyStore = keyStoreForRestore;
+  }
+  const localKey = keyStoreForRestore.getKey();
+  try {
+    const outcome = await restoreFromEncryptedBackup({
+      userDataPath,
+      backupFilePath,
+      credential,
+      localKey,
+      stopActiveServices: stopActiveServicesForRestore,
     });
-    if (
-      (await store.hasLegacyPlaintextData()) &&
-      appSettings.getLegacyPlaintextDisposition() === 'pending'
-    ) {
-      const choice = await dialog.showMessageBox({
-        type: 'warning',
-        title: 'Plaintext clipboard data remains',
-        message:
-          'ClipStack has verified the encrypted copy of your clipboard history.',
-        detail:
-          'The original database and image files are still unencrypted. Removing them reduces exposure, but file deletion cannot guarantee secure erasure on SSDs. You can keep the originals or remove the recognized legacy files now.',
-        buttons: ['Keep originals', 'Remove plaintext originals'],
-        defaultId: 0,
-        cancelId: 0,
-      });
-      if (choice.response === 1) {
-        try {
-          await store.removeLegacyPlaintextData();
-          await appSettings.setLegacyPlaintextDisposition('removed');
-        } catch (error) {
-          reportLifecycleError(error);
-          await dialog.showMessageBox({
-            type: 'error',
-            title: 'Could not remove all plaintext originals',
-            message:
-              'The encrypted history is available, but some original files may remain.',
-            detail:
-              'ClipStack will preserve them and ask again after restart. No encrypted history was removed.',
-          });
-        }
-      } else {
-        await appSettings.setLegacyPlaintextDisposition('kept');
-      }
+    if (outcome.recoveryResult.status === 'ready') {
+      await initializeApplication(userDataPath);
+      return {
+        canceled: false,
+        restored: true,
+        enteredRecoveryMode: false,
+        operationId: outcome.operationId,
+        itemCount: outcome.itemCount,
+      };
     }
-    startupMode = appSettings.getStartupMode();
-    if (process.platform === 'win32') {
+    recoveryModeStatus = {
+      isRecoveryMode: true,
+      reason: outcome.recoveryResult.reason,
+      detail: outcome.recoveryResult.message,
+      operationId: outcome.operationId,
+      journalState: outcome.recoveryResult.journalState,
+      failure: outcome.recoveryResult.failure,
+      hasPreservedRollback: true,
+      rollbackPath: null,
+    };
+    showRecoveryWindow();
+    return {
+      canceled: false,
+      restored: false,
+      enteredRecoveryMode: true,
+      operationId: outcome.operationId,
+      itemCount: outcome.itemCount,
+      error: outcome.recoveryResult.message,
+    };
+  } finally {
+    localKey.fill(0);
+  }
+};
+
+registerTrustedHandler('backups:list', async (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+  return getBackupManager().listBackups();
+});
+
+registerTrustedHandler('backups:create-now', async (_event, ...args) => {
+  if (args.length !== 0) {
+    throw new TypeError('This IPC handler does not accept arguments');
+  }
+  return getBackupManager().createAutomaticBackup();
+});
+
+registerTrustedHandler('backups:verify-automatic', async (_event, ...args) => {
+  if (args.length !== 1) {
+    throw new TypeError('A backup identifier is required');
+  }
+  const manager = getBackupManager();
+  const filePath = await manager.resolveAutomaticBackupPath(
+    assertBackupId(args[0]),
+  );
+  return manager.verifyBackupFile(filePath);
+});
+
+registerTrustedHandler('backups:export-password', async (_event, ...args) => {
+  if (args.length !== 1 || typeof args[0] !== 'string') {
+    throw new TypeError('A backup password is required');
+  }
+  const parentWindow = mainWindow ?? undefined;
+  const saveResult = parentWindow
+    ? await dialog.showSaveDialog(parentWindow, {
+        title: 'Export Password-Protected Backup',
+        defaultPath: 'clipstack-pinned-backup.csbackup',
+        filters: [{ name: 'ClipStack Backup', extensions: ['csbackup'] }],
+      })
+    : await dialog.showSaveDialog({
+        title: 'Export Password-Protected Backup',
+        defaultPath: 'clipstack-pinned-backup.csbackup',
+        filters: [{ name: 'ClipStack Backup', extensions: ['csbackup'] }],
+      });
+  if (saveResult.canceled || !saveResult.filePath) {
+    const canceledResult: PortableExportResult = {
+      canceled: true,
+      filename: null,
+      backupId: null,
+      itemCount: 0,
+    };
+    return canceledResult;
+  }
+  const exported = await getBackupManager().exportDualPortableBackup(
+    saveResult.filePath,
+    args[0],
+  );
+  const result: PortableExportResult = {
+    canceled: false,
+    filename: path.basename(saveResult.filePath),
+    backupId: exported.backupId,
+    itemCount: exported.itemCount,
+    recoveryKey: exported.recoveryKey,
+  };
+  return result;
+});
+
+registerTrustedHandler(
+  'backups:export-recovery-key',
+  async (_event, ...args) => {
+    if (args.length !== 0) {
+      throw new TypeError('This IPC handler does not accept arguments');
+    }
+    const parentWindow = mainWindow ?? undefined;
+    const saveResult = parentWindow
+      ? await dialog.showSaveDialog(parentWindow, {
+          title: 'Export Recovery-Key Backup',
+          defaultPath: 'clipstack-recovery-backup.csbackup',
+          filters: [{ name: 'ClipStack Backup', extensions: ['csbackup'] }],
+        })
+      : await dialog.showSaveDialog({
+          title: 'Export Recovery-Key Backup',
+          defaultPath: 'clipstack-recovery-backup.csbackup',
+          filters: [{ name: 'ClipStack Backup', extensions: ['csbackup'] }],
+        });
+    if (saveResult.canceled || !saveResult.filePath) {
+      const canceledResult: PortableExportResult = {
+        canceled: true,
+        filename: null,
+        backupId: null,
+        itemCount: 0,
+      };
+      return canceledResult;
+    }
+    const exported = await getBackupManager().exportPortableWithRecoveryKey(
+      saveResult.filePath,
+    );
+    const result: PortableExportResult = {
+      canceled: false,
+      filename: path.basename(saveResult.filePath),
+      backupId: exported.backupId,
+      itemCount: exported.itemCount,
+      recoveryKey: exported.recoveryKey,
+    };
+    return result;
+  },
+);
+
+registerTrustedHandler('backups:restore-automatic', async (_event, ...args) => {
+  if (args.length !== 1) {
+    throw new TypeError('A backup identifier is required');
+  }
+  const manager = getBackupManager();
+  const filePath = await manager.resolveAutomaticBackupPath(
+    assertBackupId(args[0]),
+  );
+  if (!localKeyStore) {
+    throw new Error('Local encryption key is unavailable');
+  }
+  const localKey = localKeyStore.getKey();
+  try {
+    return await executeBackupRestore(filePath, {
+      mode: 'local-key',
+      localKey,
+    });
+  } finally {
+    localKey.fill(0);
+  }
+});
+
+registerTrustedHandler('backups:restore-portable', async (_event, ...args) => {
+  if (
+    args.length !== 2 ||
+    (args[0] !== 'password' && args[0] !== 'recovery-key') ||
+    typeof args[1] !== 'string' ||
+    args[1].length === 0
+  ) {
+    throw new TypeError('A valid portable backup credential is required');
+  }
+  const parentWindow = mainWindow ?? recoveryWindow ?? undefined;
+  const openResult = parentWindow
+    ? await dialog.showOpenDialog(parentWindow, {
+        title: 'Select ClipStack Backup to Restore',
+        properties: ['openFile'],
+        filters: [{ name: 'ClipStack Backup', extensions: ['csbackup'] }],
+      })
+    : await dialog.showOpenDialog({
+        title: 'Select ClipStack Backup to Restore',
+        properties: ['openFile'],
+        filters: [{ name: 'ClipStack Backup', extensions: ['csbackup'] }],
+      });
+  if (openResult.canceled || openResult.filePaths.length === 0) {
+    const canceledResult: BackupRestoreResult = {
+      canceled: true,
+      restored: false,
+      enteredRecoveryMode: false,
+      operationId: null,
+      itemCount: 0,
+    };
+    return canceledResult;
+  }
+  const credential: BackupCredential =
+    args[0] === 'password'
+      ? { mode: 'password', password: args[1] }
+      : { mode: 'recovery-key', recoveryKey: args[1] };
+  return executeBackupRestore(openResult.filePaths[0], credential);
+});
+
+async function startNormalServices(
+  store: PersistentClipboardStore,
+  settings: AppSettings,
+): Promise<void> {
+  if (
+    (await store.hasLegacyPlaintextData()) &&
+    settings.getLegacyPlaintextDisposition() === 'pending'
+  ) {
+    const choice = await dialog.showMessageBox({
+      type: 'warning',
+      title: 'Plaintext clipboard data remains',
+      message:
+        'ClipStack has verified the encrypted copy of your clipboard history.',
+      detail:
+        'The original database and image files are still unencrypted. Removing them reduces exposure, but file deletion cannot guarantee secure erasure on SSDs. You can keep the originals or remove the recognized legacy files now.',
+      buttons: ['Keep originals', 'Remove plaintext originals'],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (choice.response === 1) {
       try {
-        applyWindowsStartupRegistration(
-          startupMode,
-          process.execPath,
-          app.getName(),
-          app.isPackaged,
-          (settings) => app.setLoginItemSettings(settings),
-          (options) => app.getLoginItemSettings(options),
-        );
+        await store.removeLegacyPlaintextData();
+        await settings.setLegacyPlaintextDisposition('removed');
       } catch (error) {
         reportLifecycleError(error);
+        await dialog.showMessageBox({
+          type: 'error',
+          title: 'Could not remove all plaintext originals',
+          message:
+            'The encrypted history is available, but some original files may remain.',
+          detail:
+            'ClipStack will preserve them and ask again after restart. No encrypted history was removed.',
+        });
       }
+    } else {
+      await settings.setLegacyPlaintextDisposition('kept');
     }
+  }
+  startupMode = settings.getStartupMode();
+  if (process.platform === 'win32') {
+    try {
+      applyWindowsStartupRegistration(
+        startupMode,
+        process.execPath,
+        app.getName(),
+        app.isPackaged,
+        (loginSettings) => app.setLoginItemSettings(loginSettings),
+        (options) => app.getLoginItemSettings(options),
+      );
+    } catch (error) {
+      reportLifecycleError(error);
+    }
+  }
 
-    await store.expireEntries();
-    expirySweepTimer = setInterval(() => {
-      void store.expireEntries().catch((error: unknown) => {
-        console.error('Failed to expire clipboard history', error);
-      });
-    }, EXPIRY_SWEEP_INTERVAL_MS);
-
-    monitoringLifecycle = new MonitoringLifecycle({
-      start: startMonitoring,
-      pause: () => clipboardMonitor?.pause(),
-      resume: () => clipboardMonitor?.resume(),
+  await store.expireEntries();
+  expirySweepTimer = setInterval(() => {
+    void store.expireEntries().catch((error: unknown) => {
+      console.error('Failed to expire clipboard history', error);
     });
-    storageQuotaManager = new StorageQuotaManager({
-      store,
-      settings: appSettings,
-      monitoring: monitoringLifecycle,
-      notify: notifyStorageState,
-      onStatistics: broadcastStorageStatistics,
-      onError: reportLifecycleError,
-    });
-    clipboardMonitor = new ClipboardMonitor({
-      reader: electronClipboardReader,
-      store: storageQuotaManager.createMonitorStore(),
-    });
-    await storageQuotaManager.start();
+  }, EXPIRY_SWEEP_INTERVAL_MS);
 
-    const startedAtLogin =
-      process.platform === 'win32' && process.argv.includes('--hidden');
-    monitoringLifecycle.initialize(startupMode, startedAtLogin);
+  monitoringLifecycle = new MonitoringLifecycle({
+    start: startMonitoring,
+    pause: () => clipboardMonitor?.pause(),
+    resume: () => clipboardMonitor?.resume(),
+  });
+  storageQuotaManager = new StorageQuotaManager({
+    store,
+    settings,
+    monitoring: monitoringLifecycle,
+    notify: notifyStorageState,
+    onStatistics: broadcastStorageStatistics,
+    onError: reportLifecycleError,
+  });
+  clipboardMonitor = new ClipboardMonitor({
+    reader: electronClipboardReader,
+    store: storageQuotaManager.createMonitorStore(),
+  });
+  await storageQuotaManager.start();
 
+  const startedAtLogin =
+    process.platform === 'win32' && process.argv.includes('--hidden');
+  monitoringLifecycle.initialize(startupMode, startedAtLogin);
+
+  backupManager = new BackupManager({
+    userDataPath: app.getPath('userData'),
+    getStore: () => clipboardStore,
+    getLocalKey: () => (localKeyStore ? localKeyStore.getKey() : null),
+    onError: reportLifecycleError,
+  });
+  backupManager.start();
+
+  if (!tray) {
     createTray();
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindow = createWindow({ show: !startedAtLogin });
-    registerGlobalShortcut(
-      (accelerator, callback) => globalShortcut.register(accelerator, callback),
-      showPanel,
-      reportLifecycleError,
-    );
+  } else {
+    showMainWindow();
+  }
+  registerGlobalShortcut(
+    (accelerator, callback) => globalShortcut.register(accelerator, callback),
+    showPanel,
+    reportLifecycleError,
+  );
+  if (!powerMonitorAttached) {
+    powerMonitorAttached = true;
     powerMonitor.on('lock-screen', () => {
       monitoringLifecycle?.lock();
       broadcastMonitoringStatus();
@@ -767,16 +1080,77 @@ app
       monitoringLifecycle?.unlock();
       broadcastMonitoringStatus();
     });
+  }
+
+  broadcastMonitoringStatus();
+}
+
+async function initializeApplication(userDataPath: string): Promise<void> {
+  // Step 2: Load independent settings (settings.json) before touching database.
+  if (!appSettings) {
+    appSettings = await AppSettings.create(userDataPath, {
+      onError: reportLifecycleError,
+    });
+  }
+
+  // Steps 3-6: Inspect journal, complete/roll back, validate active storage,
+  // and initialize PersistentClipboardStore.
+  const outcome = await runStartupRecovery({
+    userDataPath,
+    protector: new SafeStorageKeyProtector(),
+    appSettings,
+    onCleanupError: reportLifecycleError,
+  });
+
+  if (outcome.mode === 'recovery') {
+    recoveryModeStatus = outcome.status;
+    showRecoveryWindow();
+    return;
+  }
+
+  recoveryModeStatus = null;
+  localKeyStore = outcome.localKeyStore;
+  clipboardStore = outcome.store;
+
+  const previousRecoveryWindow = recoveryWindow;
+  recoveryWindow = null;
+  if (previousRecoveryWindow && !previousRecoveryWindow.isDestroyed()) {
+    previousRecoveryWindow.close();
+  }
+
+  // Steps 7-8: Initialize services and normal windows.
+  await startNormalServices(outcome.store, appSettings);
+}
+
+app
+  .whenReady()
+  .then(async () => {
+    if (!singleInstance) {
+      return;
+    }
+
+    const userDataPath = app.getPath('userData');
+    await initializeApplication(userDataPath);
 
     app.on('activate', () => {
       showMainWindow();
     });
-    broadcastMonitoringStatus();
     singleInstance.markReady();
   })
   .catch((error: unknown) => {
     console.error('Failed to initialize ClipStack', error);
-    app.quit();
+    recoveryModeStatus = {
+      isRecoveryMode: true,
+      reason: 'STARTUP_ERROR',
+      detail: error instanceof Error ? error.message : String(error),
+      operationId: null,
+      journalState: null,
+      failure: null,
+      hasPreservedRollback: false,
+      rollbackPath: null,
+    };
+    showRecoveryWindow();
+    singleInstance?.markReady();
   });
 
 app.on('before-quit', () => {
@@ -789,6 +1163,7 @@ app.on('will-quit', () => {
   if (expirySweepTimer) {
     clearInterval(expirySweepTimer);
   }
+  backupManager?.stop();
   storageQuotaManager?.stop();
   tray?.destroy();
   clipboardStore?.close();

@@ -5,6 +5,7 @@ import type {
 import MonitoringControl from './MonitoringControl';
 import StartupPreference from './StartupPreference';
 import StorageSettingsSection from './StorageSettingsSection';
+import BackupSettingsSection from './BackupSettingsSection';
 
 interface SettingsPageProps {
   startupMode: StartupMode | null;
@@ -122,22 +123,15 @@ function SettingsPage({
 
       <StorageSettingsSection />
 
-      <section className="settings-section" aria-labelledby="backup-settings">
-        <div className="settings-section-heading">
-          <h2 id="backup-settings">Backup and Recovery</h2>
-          <p>
-            Backup creation and restore controls are not available in this
-            build.
-          </p>
-        </div>
-      </section>
+      <BackupSettingsSection />
 
       <section className="settings-section" aria-labelledby="privacy-settings">
         <div className="settings-section-heading">
           <h2 id="privacy-settings">Privacy and Security</h2>
           <p>
-            Encryption and recovery controls are not presented as available
-            settings here.
+            Clipboard history is stored locally with SQLCipher and per-image
+            AES-256-GCM encryption. Portable exports use password or recovery
+            key protection independent of OS DPAPI.
           </p>
         </div>
       </section>

@@ -68,15 +68,15 @@ Electron main process
 
 ## Technology stack
 
-| Area | Technology |
-| --- | --- |
-| Desktop runtime | Electron |
-| Main and renderer language | TypeScript |
-| UI | React and CSS |
-| Build and development | Vite and Electron Forge |
-| Persistence | SQLite via `better-sqlite3-multiple-ciphers` |
-| Linting and formatting | Oxlint and Oxfmt |
-| Tests | Node.js test runner via `tsx` |
+| Area                       | Technology                                   |
+| -------------------------- | -------------------------------------------- |
+| Desktop runtime            | Electron                                     |
+| Main and renderer language | TypeScript                                   |
+| UI                         | React and CSS                                |
+| Build and development      | Vite and Electron Forge                      |
+| Persistence                | SQLite via `better-sqlite3-multiple-ciphers` |
+| Linting and formatting     | Oxlint and Oxfmt                             |
+| Tests                      | Node.js test runner via `tsx`                |
 
 ## Installation and development
 
@@ -98,16 +98,16 @@ directory for its data; it does not require an account or a cloud service.
 
 The following commands are defined in `package.json`:
 
-| Command | Purpose |
-| --- | --- |
-| `npm run start` | Start the application in development mode. |
-| `npm run typecheck` | Run the TypeScript compiler without emitting files. |
-| `npm test` | Run the test files in `tests/`. |
-| `npm run lint` | Run Oxlint and check formatting with Oxfmt. |
-| `npm run lint:fix` | Apply Oxlint fixes and write formatting changes. |
-| `npm run package` | Build and package the Electron application for the current platform. |
-| `npm run make` | Create distributable artifacts using the configured Electron Forge makers. |
-| `npm run release` | Run the configured Electron Forge release workflow. |
+| Command             | Purpose                                                                    |
+| ------------------- | -------------------------------------------------------------------------- |
+| `npm run start`     | Start the application in development mode.                                 |
+| `npm run typecheck` | Run the TypeScript compiler without emitting files.                        |
+| `npm test`          | Run the test files in `tests/`.                                            |
+| `npm run lint`      | Run Oxlint and check formatting with Oxfmt.                                |
+| `npm run lint:fix`  | Apply Oxlint fixes and write formatting changes.                           |
+| `npm run package`   | Build and package the Electron application for the current platform.       |
+| `npm run make`      | Create distributable artifacts using the configured Electron Forge makers. |
+| `npm run release`   | Run the configured Electron Forge release workflow.                        |
 
 ## Privacy and security
 

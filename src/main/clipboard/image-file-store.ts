@@ -10,7 +10,7 @@ import {
 import path from 'node:path';
 import { decryptImage, encryptImage } from '../security/encrypted-image';
 
-const IMAGE_FILENAME_PATTERN = /^image-[a-f0-9-]{36}\.csi$/;
+export const IMAGE_FILENAME_PATTERN = /^image-[a-f0-9-]{36}\.csi$/;
 
 export class ImageFileStore {
   private readonly key: Buffer;

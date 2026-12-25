@@ -14,6 +14,17 @@ import type {
   QuotaUpdateResult,
   StorageStatistics,
 } from './main/storage/storage-types';
+import {
+  isRestoreState,
+  RESTORE_FAILURE_CODES,
+} from './main/recovery/restore-types';
+import type { RecoveryModeStatus } from './main/recovery/startup-recovery';
+import type {
+  BackupRestoreResult,
+  BackupSummary,
+  BackupVerificationResult,
+  PortableExportResult,
+} from './main/backup/backup-types';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -212,6 +223,150 @@ const parseCleanupResult = (value: unknown): CleanupResult => {
   };
 };
 
+const parseRecoveryModeStatus = (value: unknown): RecoveryModeStatus | null => {
+  if (value === null) {
+    return null;
+  }
+  if (
+    !isRecord(value) ||
+    typeof value.isRecoveryMode !== 'boolean' ||
+    typeof value.reason !== 'string' ||
+    typeof value.detail !== 'string' ||
+    typeof value.hasPreservedRollback !== 'boolean'
+  ) {
+    throw new TypeError('Invalid recovery status response');
+  }
+  if (value.operationId !== null && typeof value.operationId !== 'string') {
+    throw new TypeError('Invalid recovery status response');
+  }
+  if (value.journalState !== null && !isRestoreState(value.journalState)) {
+    throw new TypeError('Invalid recovery status response');
+  }
+  if (value.rollbackPath !== null && typeof value.rollbackPath !== 'string') {
+    throw new TypeError('Invalid recovery status response');
+  }
+  let failure: RecoveryModeStatus['failure'] = null;
+  if (value.failure !== null) {
+    if (
+      !isRecord(value.failure) ||
+      typeof value.failure.code !== 'string' ||
+      !(RESTORE_FAILURE_CODES as readonly string[]).includes(
+        value.failure.code,
+      ) ||
+      typeof value.failure.message !== 'string'
+    ) {
+      throw new TypeError('Invalid recovery status response');
+    }
+    failure = {
+      code: value.failure.code as NonNullable<
+        RecoveryModeStatus['failure']
+      >['code'],
+      message: value.failure.message,
+    };
+  }
+  return {
+    isRecoveryMode: value.isRecoveryMode,
+    reason: value.reason,
+    detail: value.detail,
+    operationId: value.operationId,
+    journalState: value.journalState,
+    failure,
+    hasPreservedRollback: value.hasPreservedRollback,
+    rollbackPath: value.rollbackPath,
+  };
+};
+
+const parseBackupSummary = (value: unknown): BackupSummary => {
+  if (
+    !isRecord(value) ||
+    typeof value.backupId !== 'string' ||
+    typeof value.filename !== 'string' ||
+    typeof value.createdAt !== 'string' ||
+    typeof value.verified !== 'boolean'
+  ) {
+    throw new TypeError('Invalid backup summary response');
+  }
+  return {
+    backupId: value.backupId,
+    filename: value.filename,
+    createdAt: value.createdAt,
+    sizeBytes: readNonNegativeInteger(value.sizeBytes, 'backup size'),
+    itemCount: readNonNegativeInteger(value.itemCount, 'backup item count'),
+    verified: value.verified,
+  };
+};
+
+const parseBackupVerificationResult = (
+  value: unknown,
+): BackupVerificationResult => {
+  if (
+    !isRecord(value) ||
+    typeof value.verified !== 'boolean' ||
+    typeof value.backupId !== 'string' ||
+    typeof value.createdAt !== 'string' ||
+    (value.protectionMode !== 'local-key' &&
+      value.protectionMode !== 'portable' &&
+      value.protectionMode !== 'password' &&
+      value.protectionMode !== 'recovery-key')
+  ) {
+    throw new TypeError('Invalid backup verification response');
+  }
+  return {
+    verified: value.verified,
+    backupId: value.backupId,
+    createdAt: value.createdAt,
+    protectionMode: value.protectionMode,
+    schemaVersion: readNonNegativeInteger(
+      value.schemaVersion,
+      'backup schema version',
+    ),
+    itemCount: readNonNegativeInteger(value.itemCount, 'backup item count'),
+    imageCount: readNonNegativeInteger(value.imageCount, 'backup image count'),
+  };
+};
+
+const parsePortableExportResult = (value: unknown): PortableExportResult => {
+  if (
+    !isRecord(value) ||
+    typeof value.canceled !== 'boolean' ||
+    (value.filename !== null && typeof value.filename !== 'string') ||
+    (value.backupId !== null && typeof value.backupId !== 'string') ||
+    (value.recoveryKey !== undefined && typeof value.recoveryKey !== 'string')
+  ) {
+    throw new TypeError('Invalid portable export response');
+  }
+  return {
+    canceled: value.canceled,
+    filename: value.filename,
+    backupId: value.backupId,
+    itemCount: readNonNegativeInteger(value.itemCount, 'backup item count'),
+    ...(value.recoveryKey === undefined
+      ? {}
+      : { recoveryKey: value.recoveryKey }),
+  };
+};
+
+const parseBackupRestoreResult = (value: unknown): BackupRestoreResult => {
+  if (
+    !isRecord(value) ||
+    typeof value.canceled !== 'boolean' ||
+    typeof value.restored !== 'boolean' ||
+    typeof value.enteredRecoveryMode !== 'boolean' ||
+    (value.operationId !== null && typeof value.operationId !== 'string') ||
+    (value.error !== undefined && typeof value.error !== 'string')
+  ) {
+    throw new TypeError('Invalid backup restore response');
+  }
+  return {
+    canceled: value.canceled,
+    restored: value.restored,
+    enteredRecoveryMode: value.enteredRecoveryMode,
+    operationId: value.operationId,
+    itemCount: readNonNegativeInteger(value.itemCount, 'backup item count'),
+    ...(value.error === undefined ? {} : { error: value.error }),
+  };
+};
+
 const clipStackApi: Window['clipStack'] = {
   async getElectronVersion(): Promise<string> {
     const version: unknown = await ipcRenderer.invoke(
@@ -364,6 +519,74 @@ const clipStackApi: Window['clipStack'] = {
     ipcRenderer.on('storage:statistics-changed', handler);
     return () =>
       ipcRenderer.removeListener('storage:statistics-changed', handler);
+  },
+  async getRecoveryStatus(): Promise<RecoveryModeStatus | null> {
+    return parseRecoveryModeStatus(
+      await ipcRenderer.invoke('recovery:get-status'),
+    );
+  },
+  async retryRecoveryStartup(): Promise<RecoveryModeStatus | null> {
+    return parseRecoveryModeStatus(
+      await ipcRenderer.invoke('recovery:retry-startup'),
+    );
+  },
+  async listBackups(): Promise<BackupSummary[]> {
+    const result: unknown = await ipcRenderer.invoke('backups:list');
+    if (!Array.isArray(result)) {
+      throw new TypeError('Invalid backups list response');
+    }
+    return result.map(parseBackupSummary);
+  },
+  async createBackupNow(): Promise<BackupSummary> {
+    return parseBackupSummary(await ipcRenderer.invoke('backups:create-now'));
+  },
+  async verifyAutomaticBackup(
+    backupId: string,
+  ): Promise<BackupVerificationResult> {
+    if (typeof backupId !== 'string' || backupId.length === 0) {
+      throw new TypeError('Invalid backup identifier');
+    }
+    return parseBackupVerificationResult(
+      await ipcRenderer.invoke('backups:verify-automatic', backupId),
+    );
+  },
+  async exportBackupWithPassword(
+    password: string,
+  ): Promise<PortableExportResult> {
+    if (typeof password !== 'string' || password.length < 8) {
+      throw new TypeError('Backup password must be at least 8 characters');
+    }
+    return parsePortableExportResult(
+      await ipcRenderer.invoke('backups:export-password', password),
+    );
+  },
+  async exportBackupWithRecoveryKey(): Promise<PortableExportResult> {
+    return parsePortableExportResult(
+      await ipcRenderer.invoke('backups:export-recovery-key'),
+    );
+  },
+  async restoreAutomaticBackup(backupId: string): Promise<BackupRestoreResult> {
+    if (typeof backupId !== 'string' || backupId.length === 0) {
+      throw new TypeError('Invalid backup identifier');
+    }
+    return parseBackupRestoreResult(
+      await ipcRenderer.invoke('backups:restore-automatic', backupId),
+    );
+  },
+  async restorePortableBackup(
+    mode: 'password' | 'recovery-key',
+    secret: string,
+  ): Promise<BackupRestoreResult> {
+    if (
+      (mode !== 'password' && mode !== 'recovery-key') ||
+      typeof secret !== 'string' ||
+      secret.length === 0
+    ) {
+      throw new TypeError('A valid portable backup credential is required');
+    }
+    return parseBackupRestoreResult(
+      await ipcRenderer.invoke('backups:restore-portable', mode, secret),
+    );
   },
 };
 
