@@ -55,6 +55,10 @@ import {
   registerGlobalShortcut,
   SingleInstanceLifecycle,
 } from './main/lifecycle';
+import {
+  buildEditableContextMenuTemplate,
+  isBlockedProductionShortcut,
+} from './main/window-policy';
 
 const EXPIRY_SWEEP_INTERVAL_MS = 60 * 1000;
 const TRAY_ICON_FILENAME = 'clipstack-tray.png';
@@ -367,13 +371,32 @@ function createWindow(options: {
     maximizable: !isPanel,
     alwaysOnTop: isPanel,
     skipTaskbar: isPanel,
+    autoHideMenuBar: app.isPackaged,
     icon: getAssetPath(APP_ICON_FILENAME),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      devTools: !app.isPackaged,
     },
+  });
+
+  if (app.isPackaged) {
+    window.removeMenu();
+    window.setMenuBarVisibility(false);
+    window.webContents.on('before-input-event', (event, input) => {
+      if (isBlockedProductionShortcut(input)) {
+        event.preventDefault();
+      }
+    });
+  }
+
+  window.webContents.on('context-menu', (_event, params) => {
+    const template = buildEditableContextMenuTemplate(params);
+    if (template) {
+      Menu.buildFromTemplate(template).popup({ window });
+    }
   });
 
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
@@ -399,7 +422,7 @@ function createWindow(options: {
       });
   }
 
-  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+  if (!app.isPackaged && MAIN_WINDOW_VITE_DEV_SERVER_URL) {
     window.webContents.openDevTools();
   }
 
@@ -1131,6 +1154,10 @@ app
   .then(async () => {
     if (!singleInstance) {
       return;
+    }
+
+    if (app.isPackaged) {
+      Menu.setApplicationMenu(null);
     }
 
     const userDataPath = app.getPath('userData');
