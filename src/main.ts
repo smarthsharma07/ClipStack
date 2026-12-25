@@ -58,6 +58,7 @@ import {
 
 const EXPIRY_SWEEP_INTERVAL_MS = 60 * 1000;
 const TRAY_ICON_FILENAME = 'clipstack-tray.png';
+const APP_ICON_FILENAME = 'clipstack-icon.png';
 
 if (started) {
   app.quit();
@@ -366,6 +367,7 @@ function createWindow(options: {
     maximizable: !isPanel,
     alwaysOnTop: isPanel,
     skipTaskbar: isPanel,
+    icon: getAssetPath(APP_ICON_FILENAME),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
@@ -487,10 +489,12 @@ function showPanel(): void {
   panelWindow.webContents.send('panel:highlight');
 }
 
-const getTrayIconPath = (): string =>
+const getAssetPath = (filename: string): string =>
   app.isPackaged
-    ? path.join(process.resourcesPath, 'assets', TRAY_ICON_FILENAME)
-    : path.join(__dirname, '../../src/assets', TRAY_ICON_FILENAME);
+    ? path.join(process.resourcesPath, 'assets', filename)
+    : path.join(__dirname, '../../src/assets', filename);
+
+const getTrayIconPath = (): string => getAssetPath(TRAY_ICON_FILENAME);
 
 const createTray = (): void => {
   const icon = nativeImage.createFromPath(getTrayIconPath());

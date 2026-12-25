@@ -1,87 +1,95 @@
 # ClipStack
 
-ClipStack is a Windows-focused desktop clipboard manager built with Electron,
-React, TypeScript, and SQLite. It keeps recent text and image clips available
-locally, with search, pinned items, and a compact Quick Panel for retrieving a
-clip without switching to the main window.
+ClipStack is a local-first Windows desktop clipboard manager built with Electron,
+React, TypeScript, and SQLCipher. It keeps recent text and image clips available
+locally with encrypted storage, search, pinned items, automatic and portable
+backups, crash-safe restoration, and a compact Quick Panel for retrieving a clip
+without switching to the main window.
+
+The official distribution website lives in a separate repository:
+[smarthsharma07/clipstack_website](https://github.com/smarthsharma07/clipstack_website).
 
 ## Overview
 
 Clipboard contents are easy to lose when replaced by the next copy. ClipStack
 records clipboard history so you can find and reuse recent text or images. The
-main window provides History, Pinned, and Settings destinations; the floating
-Quick Panel is a separate window for quick retrieval.
-
-ClipStack is under active development. See [Project status](#project-status)
-and [Current limitations](#current-limitations) for functionality that is not
-yet available.
+main window provides History, Pinned, and Settings views; the floating Quick
+Panel is a separate window for fast retrieval, and Recovery Startup Mode handles
+startup storage failures without losing data.
 
 ## Features
 
-- **Text and image history** — records supported text and image clipboard
-  contents locally.
-- **Search and filters** — search text clips and filter history by content type
-  and date.
-- **Pinned clips** — pin entries to keep them from expiring; browse them in a
-  separate Pinned view.
-- **Automatic expiration** — temporary entries expire after 24 hours.
-- **Quick Panel** — press **Ctrl + Shift + V** on Windows to bring the
-  always-on-top panel forward. Search and select a clip to restore it to the
-  clipboard.
-- **System tray** — access ClipStack and monitoring controls from the tray.
-- **Startup preferences** — choose Automatic, Semi-auto, or Manual startup
-  behavior in Settings.
-- **Storage management** — view managed storage and quota usage, update the
-  normal quota, and preview temporary clips before confirming cleanup.
-- **Pinned-item protection** — pinned clips are excluded from expiration and
-  temporary-item cleanup.
+- **Text and image history** — records plain text (including multiline code) and
+  PNG image clipboard contents locally.
+- **Search and filters** — search text clips and filter history by content type,
+  date range, and pinned status.
+- **Pinned clips** — pin entries to disable 24-hour expiration and protect them
+  from storage quota cleanup; browse them in a dedicated Pinned view.
+- **Automatic expiration** — temporary entries expire after 24 hours by default.
+- **Quick Panel** — press **Ctrl + Shift + V** on Windows to open the
+  always-on-top panel near your cursor, filter, and restore any clip.
+- **System tray and lock awareness** — access ClipStack and pause/resume
+  monitoring from the tray; monitoring pauses automatically when Windows is
+  locked.
+- **Startup preferences** — choose Manual (default), Semi-auto, or Automatic
+  Windows startup behavior in Settings.
+- **Storage management** — 1 GB default quota with a 200 MB emergency buffer,
+  900 MB recovery threshold, and explicit cleanup previews.
+- **Encrypted local storage** — SQLCipher database (`better-sqlite3-multiple-ciphers`)
+  and per-image AES-256-GCM encryption protected by Electron `safeStorage`
+  (Windows DPAPI) or `PortableKeyProtector`.
+- **Automatic pinned-only backups** — runs every 12 hours locally, verifies
+  each archive on disk before pruning, and retains the latest five snapshots.
+- **Portable cross-device backups** — exports a single `.csbackup` file
+  unlockable independently by either a password (`scrypt`) or a generated
+  256-bit recovery key, independent of Windows DPAPI.
+- **Crash-safe restore and recovery** — journaled filesystem state machine
+  (`RestoreCoordinator`) with rollback preservation and a dedicated Recovery
+  Startup Mode UI.
 
 ## Architecture
 
 ```text
 Electron main process
-├── Application lifecycle, system tray, windows, and global shortcut
-├── Clipboard monitoring and storage quota management
-├── Persistent SQLite-backed clipboard store
+├── Single-instance lock & independent AppSettings (settings.json)
+├── Startup recovery coordinator & RestoreCoordinator (restore-journal.json)
+├── LocalKeyStore (safeStorage / DPAPI) & PortableKeyProtector
+├── PersistentClipboardStore (SQLCipher) & ImageFileStore (AES-256-GCM)
+├── ClipboardMonitor, StorageQuotaManager & BackupManager (12h pinned backups)
 └── Trusted IPC handlers
-    └── Preload bridge (typed window.clipStack API)
+    └── Preload bridge (typed & validated window.clipStack API)
         └── React renderer
             ├── Main window: History, Pinned, and Settings
-            └── Quick Panel: separate compact retrieval window
+            ├── Quick Panel: separate compact retrieval window
+            └── Recovery window: safe-halt diagnostics & portable restore
 ```
 
-- **Electron main process** owns application lifecycle, clipboard access,
-  persistence, monitoring, the system tray, and the separate Quick Panel
-  window.
-- **React renderer** presents the main application and Quick Panel using
-  TypeScript and the project's CSS design system.
-- **Preload and IPC** expose a typed `window.clipStack` API. Main-process
-  handlers validate requests and accept them only from trusted application
-  renderers. Renderer Node integration is disabled, with context isolation and
-  sandboxing enabled.
-- **Clipboard monitoring** polls the system clipboard when monitoring is
-  active, avoids recording empty content, and reports monitoring state to the
-  UI.
-- **Persistence** uses `better-sqlite3-multiple-ciphers` for SQLite-backed
-  clipboard records. Image content is stored separately from the database.
-  Temporary entries use a 24-hour expiry; pinned entries do not expire.
+- **Startup ordering** acquires the single-instance lock and loads
+  `settings.json` before touching the database, reconciles any interrupted
+  restore journal, validates active storage, and enters Recovery Startup Mode if
+  storage cannot be opened safely.
+- **Preload and IPC** expose a strictly validated `window.clipStack` API. Main
+  handlers verify trusted renderer frames and never accept arbitrary filesystem
+  paths from renderer IPC.
+- **Restore journal** (`recovery/restore-journal.json`) treats its own JSON and
+  manifests as untrusted input, derives all paths internally, rejects symlinks
+  and junctions, and preserves original data in `recovery/rollback/`.
 
 ## Technology stack
 
-| Area                       | Technology                                   |
-| -------------------------- | -------------------------------------------- |
-| Desktop runtime            | Electron                                     |
-| Main and renderer language | TypeScript                                   |
-| UI                         | React and CSS                                |
-| Build and development      | Vite and Electron Forge                      |
-| Persistence                | SQLite via `better-sqlite3-multiple-ciphers` |
-| Linting and formatting     | Oxlint and Oxfmt                             |
-| Tests                      | Node.js test runner via `tsx`                |
+| Area                       | Technology                                             |
+| -------------------------- | ------------------------------------------------------ |
+| Desktop runtime            | Electron (`45.8.2`)                                    |
+| Main and renderer language | TypeScript                                             |
+| UI                         | React and CSS                                          |
+| Build and development      | Vite and Electron Forge                                |
+| Persistence                | SQLite/SQLCipher via `better-sqlite3-multiple-ciphers` |
+| Linting and formatting     | Oxlint and Oxfmt                                       |
+| Tests                      | Node.js test runner via `tsx`                          |
 
 ## Installation and development
 
-Use a supported Windows development environment with Node.js and npm installed.
-From a terminal:
+Use a Windows development environment with Node.js and npm installed:
 
 ```powershell
 git clone https://github.com/smarthsharma07/ClipStack.git
@@ -90,19 +98,16 @@ npm install
 npm run start
 ```
 
-The development command starts Electron Forge with the Vite development
-build. The application uses the current user's local application-data
-directory for its data; it does not require an account or a cloud service.
+The application stores its data in the current user's local application-data
+directory and requires no account or cloud service.
 
 ## Development commands
-
-The following commands are defined in `package.json`:
 
 | Command             | Purpose                                                                    |
 | ------------------- | -------------------------------------------------------------------------- |
 | `npm run start`     | Start the application in development mode.                                 |
 | `npm run typecheck` | Run the TypeScript compiler without emitting files.                        |
-| `npm test`          | Run the test files in `tests/`.                                            |
+| `npm test`          | Run the automated test suite in `tests/`.                                  |
 | `npm run lint`      | Run Oxlint and check formatting with Oxfmt.                                |
 | `npm run lint:fix`  | Apply Oxlint fixes and write formatting changes.                           |
 | `npm run package`   | Build and package the Electron application for the current platform.       |
@@ -111,45 +116,27 @@ The following commands are defined in `package.json`:
 
 ## Privacy and security
 
-- Clipboard history and settings are stored locally. No cloud synchronization
-  or server-side clipboard storage is implemented.
-- The renderer accesses application capabilities through the restricted
-  preload bridge rather than raw Electron or Node.js APIs.
-- Electron windows use context isolation and sandboxing, and the renderer has
-  Node integration disabled.
-- Electron `safeStorage` is used by the local key-protection code. However,
-  **complete local database and image encryption is unfinished**; do not treat
-  local clipboard data as fully protected by end-to-end at-rest encryption.
-- **Encrypted automatic backups and portable exports are not implemented.**
-  Backup scheduling, recovery-key export, and a complete restore/recovery
-  workflow are also unavailable.
+- Clipboard history and settings are stored locally with no cloud
+  synchronization or server-side storage.
+- Renderers run with `contextIsolation: true`, `nodeIntegration: false`, and
+  `sandbox: true`.
+- **Security boundary:** Windows DPAPI-backed local key protection via Electron
+  `safeStorage` protects stored data against offline disk theft and other OS
+  users, but not against arbitrary processes running under the same Windows user
+  session.
 
 ## Current limitations
 
-- Database and image encryption still require completion and verification.
-- Automatic encrypted backups and password/recovery-key portable exports are
-  not available.
-- Backup restore, damaged-database recovery, and crash-safe cross-file restore
-  are not available.
-- Cleanup of temporary entries is previewed and user-confirmed; the UI does
-  not promise that deleting rows will reduce SQLite file size.
-- The application is Windows-focused. Other packaging targets in the Forge
-  configuration do not imply that all application behavior is supported or
-  tested on those platforms.
-
-## Roadmap
-
-Planned work includes completing and verifying local data encryption,
-implementing encrypted automatic backups and portable exports, and adding a
-crash-safe restore and recovery workflow. These items are not current features.
+- Deleting SQLite rows does not automatically run `VACUUM` to shrink the
+  database file on disk.
+- Clipboard polling (500 ms) deduplicates by content hash and cannot distinguish
+  two identical copies if the clipboard did not change between polls.
+- The application is Windows-focused.
 
 ## Project status
 
-ClipStack is an actively developed project. The current codebase includes
-clipboard history, the main History and Settings interfaces, the Quick Panel,
-tray integration, startup preferences, monitoring controls, and storage
-management. Backup and recovery capabilities remain unfinished. No published
-release or download statistics are claimed here.
+ClipStack `1.0.0` is at Release Candidate stage with 81 passing automated tests
+and verified Windows Electron Forge packaging.
 
 ## License
 
