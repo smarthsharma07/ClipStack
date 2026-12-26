@@ -49,19 +49,62 @@ startup storage failures without losing data.
 
 ## Architecture
 
-```text
-Electron main process
-├── Single-instance lock & independent AppSettings (settings.json)
-├── Startup recovery coordinator & RestoreCoordinator (restore-journal.json)
-├── LocalKeyStore (safeStorage / DPAPI) & PortableKeyProtector
-├── PersistentClipboardStore (SQLCipher) & ImageFileStore (AES-256-GCM)
-├── ClipboardMonitor, StorageQuotaManager & BackupManager (12h pinned backups)
-└── Trusted IPC handlers
-    └── Preload bridge (typed & validated window.clipStack API)
-        └── React renderer
-            ├── Main window: History, Pinned, and Settings
-            ├── Quick Panel: separate compact retrieval window
-            └── Recovery window: safe-halt diagnostics & portable restore
+```mermaid
+flowchart TD
+    Boot["1. SingleInstanceLifecycle"] --> Settings["2. AppSettings (settings.json)"]
+    Settings --> KeyStore["3. LocalKeyStore (safeStorage / PortableKeyProtector)"]
+    KeyStore --> StartupRec["4. StartupRecoveryCoordinator & RestoreCoordinator"]
+
+    StartupRec -- "Valid active storage" --> Store["5. PersistentClipboardStore (SQLCipher + ImageFileStore)"]
+    StartupRec -- "Blocked / Corrupt" --> RecWin["Recovery Window (?recovery=1)"]
+
+    subgraph Services["Main Process Services"]
+        Monitor["ClipboardMonitor (500ms poll + Win lock aware)"]
+        Quota["StorageQuotaManager (1GB quota / 200MB buffer)"]
+        Backup["BackupManager (12h pinned-only, 5 retained)"]
+        Tray["Tray, Shortcuts (Ctrl+Shift+V) & Window Policy"]
+    end
+
+    Store --> Quota
+    Quota --> Monitor
+    Store --> Backup
+    Services --> IPC["Trusted IPC Handlers (Frame & Input Validated)"]
+    StartupRec --> IPC
+
+    IPC --> Preload["Preload Bridge (window.clipStack)"]
+    Preload --> MainUI["Main Window (History / Pinned / Settings)"]
+    Preload --> PanelUI["Quick Panel (?panel=1)"]
+    Preload --> RecWin
+
+    subgraph Storage["Local Encrypted Storage"]
+        DB["clipstack.encrypted.sqlite3 (SQLCipher)"]
+        Imgs["clipboard-images-encrypted/*.csi (AES-256-GCM)"]
+        Backups["backups/*.csbackup (Local & Dual-Unlock Portable)"]
+        Journal["recovery/restore-journal.json + rollback/"]
+    end
+
+    Store --> DB
+    Store --> Imgs
+    Backup --> Backups
+    StartupRec --> Journal
+```
+
+### Restore & Crash-Recovery State Machine
+
+```mermaid
+flowchart LR
+    P["prepared"] --> ODP["original_data_preserved"]
+    ODP --> CDB["candidate_db_installed"]
+    CDB --> CIMG["candidate_image_dir_installed"]
+    CIMG --> VAL["validation_successful"]
+    VAL --> COM["committed"]
+
+    ODP -. "error / missing" .-> RB["rolling_back"]
+    CDB -. "error / missing" .-> RB
+    CIMG -. "error / missing" .-> RB
+    VAL -. "validation failed" .-> RB
+    RB --> RBD["rolled_back"]
+    RB -. "original missing / corrupt" .-> REQ["recovery_required"]
 ```
 
 - **Startup ordering** acquires the single-instance lock and loads
@@ -69,11 +112,16 @@ Electron main process
   restore journal, validates active storage, and enters Recovery Startup Mode if
   storage cannot be opened safely.
 - **Preload and IPC** expose a strictly validated `window.clipStack` API. Main
-  handlers verify trusted renderer frames and never accept arbitrary filesystem
-  paths from renderer IPC.
+  handlers verify trusted renderer frames (`contextIsolation: true`,
+  `nodeIntegration: false`, `sandbox: true`) and never accept arbitrary
+  filesystem paths from renderer IPC.
 - **Restore journal** (`recovery/restore-journal.json`) treats its own JSON and
   manifests as untrusted input, derives all paths internally, rejects symlinks
   and junctions, and preserves original data in `recovery/rollback/`.
+- **Dual-unlock portable backups** (`.csbackup`) wrap a single 256-bit backup
+  data-encryption key (BDEK) with both a password (`scrypt`) and a generated
+  256-bit recovery key, enabling cross-device restoration independent of
+  Windows DPAPI.
 
 ## Technology stack
 
